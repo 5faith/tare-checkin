@@ -5,15 +5,24 @@ import { api } from "../api";
 import type { RecordView } from "../types";
 
 const store = useAccountsStore();
+// 记录日期按本地时区生成，月份筛选也必须用本地时间，否则每月 1 号早上会显示上个月
+function localMonth(d: Date) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function localDate(d: Date) {
+  return `${localMonth(d)}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 const selected = ref(store.accounts[0]?.id ?? "");
-const month = ref(new Date().toISOString().slice(0, 7));
+const month = ref(localMonth(new Date()));
 const records = ref<RecordView[]>([]);
 
 async function load() {
   if (!selected.value) return;
   const list = await api.getHistory(selected.value, month.value);
-  // 只展示实际发起的签到记录；“已签到”只用于今日状态，不进入历史
-  records.value = list.filter(r => r.status !== "already");
+  // “今日已签”同样是有效签到记录，需要保留，否则外部客户端已签到时会显示为空
+  records.value = list;
 }
 
 onMounted(load);
@@ -29,6 +38,7 @@ watch(
 
 function statusText(status: string) {
   if (status === "success") return "成功";
+  if (status === "already") return "已签到";
   if (status === "failed") return "失败";
   return status;
 }
@@ -36,7 +46,7 @@ const streak = computed(() => {
   let count = 0;
   const set = new Set(records.value.filter(r => r.status === "success" || r.status === "already").map(r => r.date));
   const day = new Date();
-  while (set.has(day.toISOString().slice(0, 10))) {
+  while (set.has(localDate(day))) {
     count++;
     day.setDate(day.getDate() - 1);
   }
