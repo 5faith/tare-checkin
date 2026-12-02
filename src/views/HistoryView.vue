@@ -67,7 +67,8 @@ const streak = computed(() => {
       <li v-for="r in records" :key="r.date">
         <span>{{ r.date }}</span>
         <span>{{ statusText(r.status) }}</span>
-        <span>{{ r.credits }}</span>
+        <span class="source">{{ r.source === "scheduled" ? "定时" : "手动" }}</span>
+        <span class="credits">{{ r.credits }}</span>
       </li>
     </ul>
   </section>

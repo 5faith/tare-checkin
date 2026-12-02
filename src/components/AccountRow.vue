@@ -4,6 +4,7 @@ import type { AccountView } from "../types";
 import { useAccountsStore } from "../stores/accounts";
 import { api } from "../api";
 import CreditsHistoryModal from "./CreditsHistoryModal.vue";
+import UsageDashboardModal from "./UsageDashboardModal.vue";
 
 const props = defineProps<{ account: AccountView }>();
 const store = useAccountsStore();
@@ -11,6 +12,7 @@ const busy = ref(false);
 const balanceBusy = ref(false);
 const balance = ref<number | null>(null);
 const showHistory = ref(false);
+const showUsage = ref(false);
 const confirmDelete = ref(false);
 const deleting = ref(false);
 const message = ref("");
@@ -167,6 +169,11 @@ async function removeAccount() {
         <button class="balance-pill" title="查看历史积分明细" @click.stop="showHistory = true">
           积分 {{ balance === null ? "—" : balance }} <span class="chevron">›</span>
         </button>
+        <button class="icon-btn plain usage-btn" title="用量看板" aria-label="用量看板" @click.stop="showUsage = true">
+          <svg viewBox="0 0 24 24">
+            <path d="M3 3v18h18" /><path d="M7 16v-5" /><path d="M12 16V7" /><path d="M17 16v-8" />
+          </svg>
+        </button>
         <button class="link" :disabled="balanceBusy" @click.stop="refreshAccount">
           {{ balanceBusy ? "查询中…" : "刷新" }}
         </button>
@@ -202,6 +209,7 @@ async function removeAccount() {
       </button>
     </div>
     <CreditsHistoryModal v-if="showHistory" :account="account" @close="showHistory = false" />
+    <UsageDashboardModal v-if="showUsage" :account="account" @close="showUsage = false" />
     <div v-if="confirmDelete" class="modal-mask" @click.self="confirmDelete = false">
       <div class="modal">
         <h2>删除账号</h2>

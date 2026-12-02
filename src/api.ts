@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AccountView, CheckinResult, CreditPack, RecordView } from "./types";
+import type { AccountView, CheckinResult, CreditPack, RecordView, ScheduleConfig, UsageRange, UsageSummary } from "./types";
 
 export const api = {
   listAccounts: () => invoke<AccountView[]>("list_accounts"),
@@ -8,6 +8,7 @@ export const api = {
   checkinAccount: (id: string) => invoke<CheckinResult>("checkin_account", { id }),
   checkinAll: () => invoke<CheckinResult[]>("checkin_all"),
   getBalance: (id: string) => invoke<number>("get_balance", { id }),
+  getUsage: (id: string, range: UsageRange) => invoke<UsageSummary>("get_usage", { id, range }),
   getCreditsHistory: (id: string) => invoke<CreditPack[]>("get_credits_history", { id }),
   getHistory: (accountId: string, month: string) => invoke<RecordView[]>("get_history", { accountId, month }),
   setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),
@@ -17,4 +18,7 @@ export const api = {
   renewDeviceId: (id: string) => invoke<string>("renew_device_id", { id }),
   getMaxAccounts: () => invoke<number>("get_max_accounts"),
   setMaxAccounts: (value: number) => invoke<void>("set_max_accounts", { value }),
+  getSchedule: () => invoke<ScheduleConfig>("get_schedule"),
+  setSchedule: (enabled: boolean, time: string) => invoke<void>("set_schedule", { enabled, time }),
+  setAutoStart: (enabled: boolean) => invoke<void>("set_auto_start", { enabled }),
 };
