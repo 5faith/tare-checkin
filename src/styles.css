@@ -17,10 +17,16 @@ body {
   --border: #e5e7eb;
 }
 .app-shell { display: flex; flex-direction: column; height: 100%; background: var(--bg); }
-.titlebar { height: 36px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.titlebar .title { font-size: 13px; font-weight: 600; }
-.titlebar .actions button { width: 28px; height: 24px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
-.titlebar .actions button:hover { background: var(--border); }
+.titlebar { position: relative; height: 36px; display: flex; align-items: center; justify-content: center; background: var(--panel); border-bottom: 1px solid var(--border); }
+.titlebar .title { font-size: 13px; font-weight: 600; pointer-events: none; }
+.titlebar .traffic { position: absolute; right: 12px; display: flex; align-items: center; gap: 8px; }
+.titlebar .dot { width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 1px solid rgba(0, 0, 0, 0.12); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.titlebar .dot.close { background: #ff5f57; }
+.titlebar .dot.min { background: #febc2e; }
+.titlebar .dot svg { width: 10px; height: 10px; opacity: 0; stroke: rgba(0, 0, 0, 0.55); stroke-width: 1.6; stroke-linecap: round; fill: none; }
+.titlebar .traffic:hover .dot svg { opacity: 1; }
+.titlebar .dot:hover { filter: brightness(0.95); }
+.titlebar .dot:active { filter: brightness(0.85); }
 .tabs { display: flex; gap: 4px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .tabs button { flex: 1; height: 28px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
 .tabs button.active { background: #e8f0fe; color: var(--accent); font-weight: 600; }

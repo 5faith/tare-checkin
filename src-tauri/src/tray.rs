@@ -26,11 +26,14 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            // 只处理抬起事件：Windows 会同时上报 Down/Up，两个都处理会导致单次点击切换两次
             if let TrayIconEvent::Click {
                 button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
                 ..
             } = event
             {
+                log::info!("托盘图标单击，切换窗口显示");
                 toggle_window(tray.app_handle());
             }
         });
