@@ -38,6 +38,42 @@ pub struct CheckinResult {
     pub message: Option<String>,
 }
 
+/// 用量看板返回给前端的聚合结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageSummary {
+    pub range: String,
+    pub total_credits: f64,
+    pub session_count: u32,
+    /// 仅 7 天/30 天范围提供；今日为 None
+    pub avg_daily_credits: Option<f64>,
+    pub tokens: TokenUsage,
+    pub buckets: Vec<UsageBucket>,
+    pub models: Vec<ModelUsage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TokenUsage {
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageBucket {
+    /// 今日为小时（00、01…），7/30 天为日期（MM-DD）
+    pub label: String,
+    pub credits: f64,
+    pub sessions: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelUsage {
+    pub name: String,
+    pub credits: f64,
+    pub sessions: u32,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RecordView {
     pub date: String,
@@ -45,4 +81,6 @@ pub struct RecordView {
     pub credits: f64,
     pub error_code: Option<String>,
     pub message: Option<String>,
+    /// 签到来源：manual（手动）/ scheduled（定时）
+    pub source: String,
 }

@@ -26,6 +26,40 @@ pub struct CreditPack {
     pub used: f64,
 }
 
+/// 用量接口的一条记录（按对话分组）。只保留聚合需要的字段，
+/// 响应中的 user_input_preview 等隐私内容不进入结构体。
+#[derive(Debug, Deserialize)]
+pub struct UsageRecord {
+    #[serde(default)]
+    pub credits_float: f64,
+    #[serde(default)]
+    pub usage_time: i64,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub extra_info: UsageExtra,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UsageExtra {
+    #[serde(default)]
+    pub input_token: i64,
+    #[serde(default)]
+    pub output_token: i64,
+    #[serde(default)]
+    pub cache_read_token: i64,
+    #[serde(default)]
+    pub cache_write_token: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UsagePage {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default, rename = "user_usage_group_by_sessions")]
+    pub sessions: Vec<UsageRecord>,
+}
+
 /// Trae 账号资料，目前只取展示用的昵称。
 #[derive(Debug, Default)]
 pub struct UserProfile {
@@ -121,6 +155,49 @@ impl TraeApi {
             .get("total_balance")
             .and_then(|v| v.as_f64())
             .ok_or(ApiError { http_status: None, code: None, message: "响应缺少 total_balance".into() })
+    }
+
+    /// 查询用量记录（按对话分组）。page_size 上限实测为 50。
+    pub async fn usage_sessions(
+        &self,
+        jwt: &str,
+        start_time: i64,
+        end_time: i64,
+        page_num: u32,
+    ) -> Result<UsagePage, ApiError> {
+        let body = serde_json::json!({
+            "start_time": start_time,
+            "end_time": end_time,
+            "page_size": 50,
+            "page_num": page_num,
+            "usage_type": [7]
+        });
+        let resp = self
+            .client
+            .post(format!("{}/trae/api/v1/pay/query_user_usage_group_by_session", self.base))
+            .header("Authorization", format!("Cloud-IDE-JWT {jwt}"))
+            .header("X-User-Region", "cn")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ApiError { http_status: None, code: None, message: e.to_string() })?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+        let code = value.get("code").and_then(|v| v.as_i64());
+        if status >= 400 || code.unwrap_or(0) != 0 {
+            return Err(ApiError {
+                http_status: Some(status),
+                code,
+                message: value.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            });
+        }
+        serde_json::from_value(value).map_err(|e| ApiError {
+            http_status: Some(status),
+            code,
+            message: format!("用量字段解析失败: {e}"),
+        })
     }
 
     /// 历史积分明细：合并“在用/获得的积分包”和“已过期积分包”，对应 Trae 网页的历史明细。
@@ -339,6 +416,60 @@ mod tests {
         let status = api.status("jwt", "1234567890123456").await.unwrap();
         assert!(status.checked_in);
         assert_eq!(status.credits, 150.0);
+    }
+
+    #[tokio::test]
+    async fn usage_parses_sessions_and_token_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/trae/api/v1/pay/query_user_usage_group_by_session"))
+            .and(header("authorization", "Cloud-IDE-JWT jwt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 2,
+                "user_usage_group_by_sessions": [
+                    {
+                        "credits_float": 1.5,
+                        "usage_time": 100,
+                        "model_name": "M",
+                        "user_input_preview": "不应进入结构体",
+                        "extra_info": {
+                            "input_token": 10, "output_token": 2,
+                            "cache_read_token": 3, "cache_write_token": 4
+                        }
+                    },
+                    {
+                        "credits_float": 2.0,
+                        "usage_time": 200,
+                        "model_name": "N"
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let api = TraeApi::with_base(server.uri());
+        let page = api.usage_sessions("jwt", 1, 200, 1).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.sessions.len(), 2);
+        assert_eq!(page.sessions[0].credits_float, 1.5);
+        assert_eq!(page.sessions[0].extra_info.input_token, 10);
+        assert_eq!(page.sessions[0].extra_info.cache_write_token, 4);
+        assert_eq!(page.sessions[1].model_name, "N");
+    }
+
+    #[tokio::test]
+    async fn usage_maps_api_error_code() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/trae/api/v1/pay/query_user_usage_group_by_session"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": 9004, "message": "参数错误", "total": 0, "user_usage_group_by_sessions": []
+            })))
+            .mount(&server)
+            .await;
+        let api = TraeApi::with_base(server.uri());
+        let err = api.usage_sessions("jwt", 1, 2, 1).await.unwrap_err();
+        assert_eq!(err.code, Some(9004));
+        assert_eq!(err.message, "参数错误");
     }
 
     #[tokio::test]

@@ -68,6 +68,18 @@ impl Db {
             conn.execute("ALTER TABLE accounts ADD COLUMN nickname TEXT", [])
                 .map_err(|e| e.to_string())?;
         }
+        // 旧记录的来源统一视为手动签到
+        let mut stmt = conn.prepare("PRAGMA table_info(checkin_records)").map_err(|e| e.to_string())?;
+        let record_columns = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        if !record_columns.iter().any(|c| c == "source") {
+            conn.execute("ALTER TABLE checkin_records ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'", [])
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -204,16 +216,17 @@ impl Db {
         credits: f64,
         error_code: Option<&str>,
         message: Option<&str>,
+        source: &str,
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            r#"INSERT INTO checkin_records (account_id,date,status,credits,error_code,message,created_at)
-               VALUES (?1,?2,?3,?4,?5,?6,strftime('%s','now'))
+            r#"INSERT INTO checkin_records (account_id,date,status,credits,error_code,message,source,created_at)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,strftime('%s','now'))
                ON CONFLICT(account_id,date) DO UPDATE SET
                  status=excluded.status, credits=excluded.credits,
                  error_code=excluded.error_code, message=excluded.message,
-                 created_at=excluded.created_at"#,
-            params![account_id, date, status, credits, error_code, message],
+                 source=excluded.source, created_at=excluded.created_at"#,
+            params![account_id, date, status, credits, error_code, message, source],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -222,7 +235,7 @@ impl Db {
     pub fn records_for_month(&self, account_id: &str, month: &str) -> Result<Vec<RecordView>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT date,status,credits,error_code,message FROM checkin_records WHERE account_id=?1 AND date LIKE ?2 ORDER BY date DESC")
+            .prepare("SELECT date,status,credits,error_code,message,source FROM checkin_records WHERE account_id=?1 AND date LIKE ?2 ORDER BY date DESC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![account_id, format!("{month}-%")], |r| {
@@ -232,6 +245,7 @@ impl Db {
                     credits: r.get(2)?,
                     error_code: r.get(3)?,
                     message: r.get(4)?,
+                    source: r.get(5)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -248,6 +262,13 @@ impl Db {
         conn.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get(0))
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn remove_setting(&self, key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM settings WHERE key=?1", params![key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -299,11 +320,12 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let acc = sample_account();
         db.insert_account(&acc, "jwt", "session").unwrap();
-        db.upsert_record(&acc.id, "2026-12-02", "failed", 0.0, Some("4017"), Some("风控")).unwrap();
-        db.upsert_record(&acc.id, "2026-12-02", "success", 150.0, None, None).unwrap();
+        db.upsert_record(&acc.id, "2026-12-02", "failed", 0.0, Some("4017"), Some("风控"), "manual").unwrap();
+        db.upsert_record(&acc.id, "2026-12-02", "success", 150.0, None, None, "scheduled").unwrap();
         let rows = db.records_for_month(&acc.id, "2026-12").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "success");
         assert_eq!(rows[0].credits, 150.0);
+        assert_eq!(rows[0].source, "scheduled");
     }
 }

@@ -4,7 +4,10 @@ use crate::state::AppState;
 use chrono::{Local, Utc};
 use tokio::time::{sleep, Duration};
 
-pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool) -> CheckinResult {
+pub const SOURCE_MANUAL: &str = "manual";
+pub const SOURCE_SCHEDULED: &str = "scheduled";
+
+pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool, source: &str) -> CheckinResult {
     let _guard = state.checkin_lock.lock().await;
     let account = match state.db.list_accounts() {
         Ok(list) => match list.into_iter().find(|a| a.id == account_id) {
@@ -50,7 +53,7 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
 
     match state.api.status(&jwt, &account.device_id).await {
         Ok(status) if status.checked_in => {
-            let _ = state.db.upsert_record(&account.id, &today(), "already", status.credits, None, None);
+            let _ = state.db.upsert_record(&account.id, &today(), "already", status.credits, None, None, source);
             let _ = state.db.update_status(&account.id, "ready", None, None);
             log::info!("签到结果: remark={} status=already credits={}", account.remark, status.credits);
             return CheckinResult {
@@ -63,7 +66,7 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             };
         }
         Ok(_) => {}
-        Err(e) => return handle_error(state, &account.id, &account.remark, e).await,
+        Err(e) => return handle_error(state, &account.id, &account.remark, e, source).await,
     }
 
     match state.api.claim(&jwt, &account.device_id).await {
@@ -71,7 +74,7 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             let credits = status.credits + status.extra_credits;
             let status_text = if status.code == 0 { "success" } else { "failed" };
             let error_code = if status.code == 0 { None } else { Some(status.code.to_string()) };
-            let _ = state.db.upsert_record(&account.id, &today(), status_text, credits, error_code.as_deref(), status.message.as_deref());
+            let _ = state.db.upsert_record(&account.id, &today(), status_text, credits, error_code.as_deref(), status.message.as_deref(), source);
             let _ = state.db.update_status(&account.id, if status.code == 0 { "ready" } else { "error" }, None, status.message.as_deref());
             log::info!("签到结果: remark={} status={} credits={}", account.remark, status_text, credits);
             CheckinResult {
@@ -83,15 +86,15 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
                 message: status.message,
             }
         }
-        Err(e) => handle_error(state, &account.id, &account.remark, e).await,
+        Err(e) => handle_error(state, &account.id, &account.remark, e, source).await,
     }
 }
 
-async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate::trae_api::ApiError) -> CheckinResult {
+async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate::trae_api::ApiError, source: &str) -> CheckinResult {
     let action = map(e.code, e.http_status.unwrap_or(0), &e.message);
     let code = e.code.map(|c| c.to_string());
     log::warn!("签到失败: remark={} code={:?} http={:?}", remark, code, e.http_status);
-    let _ = state.db.upsert_record(account_id, &today(), "failed", 0.0, code.as_deref(), Some(&e.message));
+    let _ = state.db.upsert_record(account_id, &today(), "failed", 0.0, code.as_deref(), Some(&e.message), source);
     match action {
         ErrorAction::Cooldown(secs) => {
             log::warn!("进入冷却: remark={} 时长={}s", remark, secs);
@@ -117,16 +120,54 @@ async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate
     }
 }
 
-pub async fn checkin_all(state: &AppState) -> Vec<CheckinResult> {
+pub async fn checkin_all(state: &AppState, source: &str) -> Vec<CheckinResult> {
     let accounts: Vec<_> = state.db.list_accounts().unwrap_or_default().into_iter().filter(|a| a.enabled).collect();
-    log::info!("一键签到开始: 启用的账号数={}", accounts.len());
+    log::info!("一键签到开始: 启用的账号数={} source={}", accounts.len(), source);
     let mut results = Vec::new();
     for (i, account) in accounts.iter().enumerate() {
         if i > 0 {
             let wait = 3 + rand::random::<u64>() % 8;
             sleep(Duration::from_secs(wait)).await;
         }
-        results.push(checkin_one(state, &account.id, false).await);
+        results.push(checkin_one(state, &account.id, false, source).await);
+    }
+    results
+}
+
+/// 定时签到：仅处理当天尚未成功（success/already）的启用账号。
+pub async fn checkin_scheduled(state: &AppState) -> Vec<CheckinResult> {
+    let date = today();
+    let accounts: Vec<_> = state
+        .db
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.enabled)
+        .filter(|a| {
+            // 已成功或已签到的账号不再请求接口
+            match state.db.today_record(&a.id, &date) {
+                Ok(Some(r)) => r.status != "success" && r.status != "already",
+                _ => true,
+            }
+        })
+        .collect();
+    log::info!("定时签到开始: 待处理账号数={}", accounts.len());
+    let mut results = Vec::new();
+    for (i, account) in accounts.iter().enumerate() {
+        if i > 0 {
+            let wait = 3 + rand::random::<u64>() % 8;
+            sleep(Duration::from_secs(wait)).await;
+        }
+        // 执行前再次确认，避免与手动签到并发时重复请求
+        let done = matches!(
+            state.db.today_record(&account.id, &date),
+            Ok(Some(r)) if r.status == "success" || r.status == "already"
+        );
+        if done {
+            log::info!("定时签到跳过已完成账号: remark={}", account.remark);
+            continue;
+        }
+        results.push(checkin_one(state, &account.id, false, SOURCE_SCHEDULED).await);
     }
     results
 }

@@ -18,7 +18,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<crate::state::AppState>();
-                    let results = crate::checkin::checkin_all(&state).await;
+                    let results = crate::checkin::checkin_all(&state, crate::checkin::SOURCE_MANUAL).await;
                     crate::checkin::notify_summary(&app, &results);
                 });
             }
