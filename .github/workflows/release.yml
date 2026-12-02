@@ -13,7 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        # v6.0.3 起支持 SHA-256 对象格式仓库，v4 会因 checkout 按 SHA 拉取失败
+        uses: actions/checkout@v6
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
