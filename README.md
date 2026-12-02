@@ -2,6 +2,12 @@
 
 Trae CN 多账号每日签到桌面工具，基于 Tauri 2 + Vue 3，仅支持 Windows。
 
+## 截图
+
+| 账号 | 历史 | 设置 |
+| --- | --- | --- |
+| ![账号](docs/screenshots/accounts.png) | ![历史](docs/screenshots/history.png) | ![设置](docs/screenshots/settings.png) |
+
 ## 功能
 
 - 多账号管理：内嵌 WebView2 登录，或导入本机 Trae CN 客户端登录态
