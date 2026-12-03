@@ -5,7 +5,7 @@
   "identifier": "com.fibel.tarecheckin",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:29999",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
