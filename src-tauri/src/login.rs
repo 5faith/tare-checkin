@@ -122,6 +122,10 @@ pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Res
         .inner_size(480.0, 720.0)
         .build()
         .map_err(|e| e.to_string())?;
+    // 豆包 SSO 会通过 window.open 打开 accounts.doubao.com，必须在用户点击前接管新窗口请求
+    if let Err(e) = webview2_probe::install_same_window_handler(app) {
+        log::warn!("注册登录窗口新窗口处理器失败，登录可能无法跳转豆包 SSO: {e}");
+    }
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     // 只删 Cookie 时页面仍会显示“已登录”（SPA 不刷新），必须同时清 localStorage 并刷新，
     // 让用户看到真正的未登录页面，避免误以为登录态还在

@@ -11,7 +11,9 @@ use tauri::{AppHandle, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2CookieList, ICoreWebView2_2,
 };
-use webview2_com::{ExecuteScriptCompletedHandler, GetCookiesCompletedHandler};
+use webview2_com::{
+    ExecuteScriptCompletedHandler, GetCookiesCompletedHandler, NewWindowRequestedEventHandler,
+};
 use windows_core::Interface;
 use windows_strings::{HSTRING, PWSTR};
 
@@ -102,6 +104,48 @@ fn find_cookie(list: &ICoreWebView2CookieList, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 登录入口会通过 window.open 打开豆包 SSO（accounts.doubao.com）。
+/// wry 默认拦截新窗口请求，导致内嵌窗口停在登录页、始终拿不到会话；
+/// 这里把新窗口地址改为在当前登录窗口内导航，保证 Cookie/localStorage 落在同一 WebView。
+pub fn install_same_window_handler(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("login").ok_or("登录窗口不存在")?;
+    window
+        .with_webview(|platform| {
+            let result = (|| -> Result<(), String> {
+                let controller = platform.controller();
+                let core = unsafe { controller.CoreWebView2() }.map_err(|e| e.to_string())?;
+                let handler = NewWindowRequestedEventHandler::create(Box::new(|sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    if unsafe { args.Uri(&mut uri) }.is_err() || uri.0.is_null() {
+                        return Ok(());
+                    }
+                    let url = unsafe { uri.to_string() }.unwrap_or_default();
+                    unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(uri.0 as _) };
+                    if !url.is_empty() {
+                        // 只记录路径，避免把回调 URL 中的票据写进日志
+                        let brief = url.split('?').next().unwrap_or(&url);
+                        log::info!("登录窗口收到新窗口请求，改为当前窗口打开: {brief}");
+                        unsafe { sender.Navigate(&HSTRING::from(url.as_str())) }.ok();
+                        let _ = unsafe { args.SetHandled(true) };
+                    }
+                    Ok(())
+                }));
+                let mut token = 0;
+                unsafe { core.add_NewWindowRequested(&handler, &mut token) }
+                    .map_err(|e| e.to_string())?;
+                log::info!("登录窗口已注册新窗口处理器");
+                Ok(())
+            })();
+            if let Err(e) = result {
+                log::error!("注册登录窗口新窗口处理器失败: {e}");
+            }
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// 清空登录窗口的全部 Cookie，便于重新登录另一个账号。

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
 pub struct ApiStatus {
@@ -78,6 +78,37 @@ pub struct TraeApi {
     base: String,
 }
 
+/// 签到请求来源标识（官方枚举：0=官网 1=IDE 2=Lite 3=SoloWeb ...）。
+/// 实测缺少该字段时领取接口会返回 9074（ErrWorkRiskControlBanned，风控拦截）。
+const REQ_SOURCE_IDE: i64 = 1;
+
+/// 统一记录接口响应概要：HTTP 状态、业务码、消息、顶层字段名与耗时。
+/// 只记录结构不记录数据，便于后续对比官方接口变更，同时避免把 JWT、积分明细等写入日志。
+fn log_response(op: &str, path: &str, http: u16, value: &serde_json::Value, elapsed: Duration) {
+    let code = value
+        .get("code")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            value
+                .pointer("/ResponseMetadata/Error/Code")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        });
+    let message = value
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.pointer("/ResponseMetadata/Error/Message").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let keys: Vec<&str> = value
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    log::info!(
+        "{op} 响应: path={path} http={http} code={code:?} msg={message} 顶层字段={keys:?} 耗时={}ms",
+        elapsed.as_millis()
+    );
+}
+
 impl TraeApi {
     pub fn new() -> Self {
         Self::with_base("https://api.trae.cn".into())
@@ -92,6 +123,7 @@ impl TraeApi {
     }
 
     async fn post(&self, path: &str, jwt: Option<&str>, device_id: Option<&str>, body: &str) -> Result<ApiStatus, ApiError> {
+        let started = Instant::now();
         let mut req = self.client.post(format!("{}{}", self.base, path)).body(body.to_string());
         if let Some(jwt) = jwt {
             req = req.header("Authorization", format!("Cloud-IDE-JWT {jwt}"));
@@ -104,7 +136,11 @@ impl TraeApi {
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+            .map_err(|e| {
+                log::warn!("签到接口响应解析失败: path={path} http={status} len={} err={e}", text.len());
+                ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") }
+            })?;
+        log_response("签到接口", path, status, &value, started.elapsed());
         let code = value.get("code").and_then(|v| v.as_i64());
         let parsed: ApiStatus = serde_json::from_value(value).map_err(|e| ApiError {
             http_status: Some(status), code, message: format!("字段解析失败: {e}"),
@@ -120,10 +156,13 @@ impl TraeApi {
     }
 
     pub async fn claim(&self, jwt: &str, device_id: &str) -> Result<ApiStatus, ApiError> {
-        self.post("/trae/api/v2/ug/checkin_credits/claim", Some(jwt), Some(device_id), "{}").await
+        // 必须带 req_source，否则服务端风控按匿名来源处理，返回 9074 风控拦截
+        let body = serde_json::json!({ "req_source": REQ_SOURCE_IDE }).to_string();
+        self.post("/trae/api/v2/ug/checkin_credits/claim", Some(jwt), Some(device_id), &body).await
     }
 
     async fn post_json(&self, path: &str, jwt: &str, device_id: &str, body: &str) -> Result<serde_json::Value, ApiError> {
+        let started = Instant::now();
         let resp = self
             .client
             .post(format!("{}{path}", self.base))
@@ -137,7 +176,11 @@ impl TraeApi {
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+            .map_err(|e| {
+                log::warn!("业务接口响应解析失败: path={path} http={status} len={} err={e}", text.len());
+                ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") }
+            })?;
+        log_response("业务接口", path, status, &value, started.elapsed());
         if status >= 400 {
             return Err(ApiError {
                 http_status: Some(status),
@@ -165,6 +208,7 @@ impl TraeApi {
         end_time: i64,
         page_num: u32,
     ) -> Result<UsagePage, ApiError> {
+        let started = Instant::now();
         let body = serde_json::json!({
             "start_time": start_time,
             "end_time": end_time,
@@ -185,6 +229,7 @@ impl TraeApi {
         let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+        log_response("用量接口", "/trae/api/v1/pay/query_user_usage_group_by_session", status, &value, started.elapsed());
         let code = value.get("code").and_then(|v| v.as_i64());
         if status >= 400 || code.unwrap_or(0) != 0 {
             return Err(ApiError {
@@ -193,11 +238,13 @@ impl TraeApi {
                 message: value.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
             });
         }
-        serde_json::from_value(value).map_err(|e| ApiError {
+        let page: UsagePage = serde_json::from_value(value).map_err(|e| ApiError {
             http_status: Some(status),
             code,
             message: format!("用量字段解析失败: {e}"),
-        })
+        })?;
+        log::info!("用量接口 分页: page={page_num} total={} records={}", page.total, page.sessions.len());
+        Ok(page)
     }
 
     /// 历史积分明细：合并“在用/获得的积分包”和“已过期积分包”，对应 Trae 网页的历史明细。
@@ -252,6 +299,7 @@ impl TraeApi {
 
     /// 查询账号资料。IDE 客户端调用该接口时只带 x-cloudide-token，不带 Authorization。
     pub async fn user_info(&self, jwt: &str) -> Result<UserProfile, ApiError> {
+        let started = Instant::now();
         let body = serde_json::json!({ "ReqSource": "IDE", "GetUIDFusionInfo": true });
         let resp = self
             .client
@@ -266,6 +314,7 @@ impl TraeApi {
         let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+        log_response("用户资料", "/cloudide/api/v3/trae/GetUserInfo", status, &value, started.elapsed());
         if status >= 400 {
             return Err(ApiError {
                 http_status: Some(status),
@@ -301,6 +350,7 @@ impl TraeApi {
     }
 
     pub async fn get_user_token(&self, session: &str) -> Result<String, ApiError> {
+        let started = Instant::now();
         let resp = self.client
             .post(format!("{}/cloudide/api/v3/common/GetUserToken", self.base))
             .header("Cookie", format!("X-Cloudide-Session={session}"))
@@ -313,7 +363,9 @@ impl TraeApi {
         let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
+        log_response("会话换Token", "/cloudide/api/v3/common/GetUserToken", status, &value, started.elapsed());
         let token = value.get("Result").and_then(|r| r.get("Token")).and_then(|t| t.as_str()).map(str::to_string);
+        log::info!("会话换Token: http={status} token_present={}", token.is_some());
         token.ok_or(ApiError { http_status: Some(status), code: None, message: "响应缺少 Result.Token".into() })
     }
 }

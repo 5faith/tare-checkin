@@ -21,17 +21,20 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
         return skip(&account, "已停用");
     }
     let now = Utc::now().timestamp();
-    if let Some(until) = account.cooldown_until {
-        if until > now {
-            log::warn!("账号仍在冷却中: remark={} 剩余={}s", account.remark, until - now);
-            return CheckinResult {
-                account_id: account.id,
-                remark: account.remark,
-                status: "skipped".into(),
-                credits: 0.0,
-                error_code: None,
-                message: Some(format!("冷却中，{} 后重试", until - now)),
-            };
+    // 手动签到由用户主动触发，不受冷却限制；定时/自动签到仍需等待冷却结束
+    if source != SOURCE_MANUAL {
+        if let Some(until) = account.cooldown_until {
+            if until > now {
+                log::warn!("账号仍在冷却中: remark={} 剩余={}s", account.remark, until - now);
+                return CheckinResult {
+                    account_id: account.id,
+                    remark: account.remark,
+                    status: "skipped".into(),
+                    credits: 0.0,
+                    error_code: None,
+                    message: Some(format!("冷却中，{} 后重试", until - now)),
+                };
+            }
         }
     }
     let Some((mut jwt, session)) = state.db.get_credentials(&account.id).ok().flatten() else {
@@ -75,7 +78,26 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             let status_text = if status.code == 0 { "success" } else { "failed" };
             let error_code = if status.code == 0 { None } else { Some(status.code.to_string()) };
             let _ = state.db.upsert_record(&account.id, &today(), status_text, credits, error_code.as_deref(), status.message.as_deref(), source);
-            let _ = state.db.update_status(&account.id, if status.code == 0 { "ready" } else { "error" }, None, status.message.as_deref());
+            if status.code == 0 {
+                let _ = state.db.update_status(&account.id, "ready", None, None);
+            } else {
+                log::warn!(
+                    "签到领取失败: remark={} code={} message={}",
+                    account.remark,
+                    status.code,
+                    status.message.as_deref().unwrap_or_default()
+                );
+                // 9074（风控拦截）等业务码按冷却写入，避免状态页显示为普通错误
+                match map(Some(status.code), 200, "") {
+                    ErrorAction::Cooldown(secs) => {
+                        let until = Utc::now().timestamp() + secs;
+                        let _ = state.db.update_status(&account.id, "cooldown", Some(until), status.message.as_deref());
+                    }
+                    _ => {
+                        let _ = state.db.update_status(&account.id, "error", None, status.message.as_deref());
+                    }
+                }
+            }
             log::info!("签到结果: remark={} status={} credits={}", account.remark, status_text, credits);
             CheckinResult {
                 account_id: account.id,
