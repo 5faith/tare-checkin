@@ -54,7 +54,9 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
         }
     }
 
-    match state.api.status(&jwt, &account.device_id).await {
+    // 签到接口只认 15 位设备号，直接用账号的 16 位设备号会被风控拒绝（9074）
+    let checkin_device = crate::device::for_checkin(&account.device_id, &account.uid);
+    match state.api.status(&jwt, &checkin_device).await {
         Ok(status) if status.checked_in => {
             let _ = state.db.upsert_record(&account.id, &today(), "already", status.credits, None, None, source);
             let _ = state.db.update_status(&account.id, "ready", None, None);
@@ -72,9 +74,20 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
         Err(e) => return handle_error(state, &account.id, &account.remark, e, source).await,
     }
 
-    match state.api.claim(&jwt, &account.device_id).await {
+    match state.api.claim(&jwt, &checkin_device).await {
         Ok(status) => {
-            let credits = status.credits + status.extra_credits;
+            // 领取响应通常只返回 {code:0,message:"success"}，不含积分字段；
+            // 成功后回查一次状态，用状态里的 credits 作为本次到账积分（两者不叠加）
+            let mut credits = if status.credits > 0.0 { status.credits } else { status.extra_credits };
+            if status.code == 0 && credits == 0.0 {
+                match state.api.status(&jwt, &checkin_device).await {
+                    Ok(readback) => {
+                        credits = if readback.credits > 0.0 { readback.credits } else { readback.extra_credits };
+                        log::info!("签到积分回查: remark={} credits={} extra={}", account.remark, readback.credits, readback.extra_credits);
+                    }
+                    Err(e) => log::warn!("签到积分回查失败: remark={} err={}", account.remark, e.message),
+                }
+            }
             let status_text = if status.code == 0 { "success" } else { "failed" };
             let error_code = if status.code == 0 { None } else { Some(status.code.to_string()) };
             let _ = state.db.upsert_record(&account.id, &today(), status_text, credits, error_code.as_deref(), status.message.as_deref(), source);
