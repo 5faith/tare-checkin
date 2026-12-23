@@ -19,9 +19,14 @@ use windows_strings::{HSTRING, PWSTR};
 
 /// 在登录窗口执行一段脚本并返回执行结果（通常是 JSON 字符串）。
 pub fn execute_script(app: &AppHandle, script: &str) -> Result<String, String> {
+    execute_script_in(app, "login", script)
+}
+
+/// 在指定标签的窗口执行脚本，静默重登窗口复用同一套读取逻辑。
+pub fn execute_script_in(app: &AppHandle, label: &str, script: &str) -> Result<String, String> {
     let (tx, rx) = mpsc::channel();
     let script = script.to_string();
-    let window = app.get_webview_window("login").ok_or("登录窗口不存在")?;
+    let window = app.get_webview_window(label).ok_or("登录窗口不存在")?;
     window
         .with_webview(move |platform| {
             let result = (|| -> Result<(), String> {
@@ -49,10 +54,15 @@ pub fn execute_script(app: &AppHandle, script: &str) -> Result<String, String> {
 
 /// 读取指定 URI 下名称为 `name` 的 Cookie（HttpOnly Cookie 同样可见）。
 pub fn read_cookie(app: &AppHandle, uri: &str, name: &str) -> Result<Option<String>, String> {
+    read_cookie_in(app, "login", uri, name)
+}
+
+/// 在指定标签的窗口读取 Cookie。
+pub fn read_cookie_in(app: &AppHandle, label: &str, uri: &str, name: &str) -> Result<Option<String>, String> {
     let (tx, rx) = mpsc::channel();
     let name = name.to_string();
     let uri = uri.to_string();
-    let window = app.get_webview_window("login").ok_or("登录窗口不存在")?;
+    let window = app.get_webview_window(label).ok_or("登录窗口不存在")?;
     window
         .with_webview(move |platform| {
             let result = (|| -> Result<(), String> {
@@ -110,7 +120,12 @@ fn find_cookie(list: &ICoreWebView2CookieList, name: &str) -> Option<String> {
 /// wry 默认拦截新窗口请求，导致内嵌窗口停在登录页、始终拿不到会话；
 /// 这里把新窗口地址改为在当前登录窗口内导航，保证 Cookie/localStorage 落在同一 WebView。
 pub fn install_same_window_handler(app: &AppHandle) -> Result<(), String> {
-    let window = app.get_webview_window("login").ok_or("登录窗口不存在")?;
+    install_same_window_handler_in(app, "login")
+}
+
+/// 在指定标签的窗口接管新窗口请求，静默重登时同样需要处理豆包 SSO 跳转。
+pub fn install_same_window_handler_in(app: &AppHandle, label: &str) -> Result<(), String> {
+    let window = app.get_webview_window(label).ok_or("登录窗口不存在")?;
     window
         .with_webview(|platform| {
             let result = (|| -> Result<(), String> {

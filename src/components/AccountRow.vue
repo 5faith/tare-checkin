@@ -9,6 +9,7 @@ import UsageDashboardModal from "./UsageDashboardModal.vue";
 const props = defineProps<{ account: AccountView }>();
 const store = useAccountsStore();
 const busy = ref(false);
+const reloginBusy = ref(false);
 const balanceBusy = ref(false);
 const balance = ref<number | null>(null);
 const showHistory = ref(false);
@@ -116,6 +117,21 @@ async function checkin() {
   }
 }
 
+// 登录失效时提供一键重登：打开登录窗口，用同一账号重新获取凭据
+async function relogin() {
+  reloginBusy.value = true;
+  message.value = "";
+  try {
+    console.info("[account] 打开重新登录窗口", props.account.id);
+    await store.addByLogin(props.account.remark);
+    message.value = "登录已更新";
+  } catch (e) {
+    message.value = String(e);
+  } finally {
+    reloginBusy.value = false;
+  }
+}
+
 async function removeAccount() {
   deleting.value = true;
   try {
@@ -181,6 +197,19 @@ async function removeAccount() {
       <small v-if="message">{{ message }}</small>
     </div>
     <div class="row-actions">
+      <button
+        v-if="account.last_status === 'needs_login'"
+        class="icon-btn"
+        :disabled="reloginBusy"
+        :title="reloginBusy ? '等待登录…' : '重新登录'"
+        :aria-label="reloginBusy ? '等待登录…' : '重新登录'"
+        @click="relogin"
+      >
+        <svg viewBox="0 0 24 24">
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+          <path d="m10 17 5-5-5-5" /><path d="M15 12H3" />
+        </svg>
+      </button>
       <button
         class="icon-btn"
         :disabled="busy || !account.enabled"

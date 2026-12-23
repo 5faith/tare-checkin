@@ -34,6 +34,7 @@ pub fn run() {
         .setup(|app| {
             let db = db::Db::open(&paths::db_path())?;
             let state = state::AppState {
+                app: app.handle().clone(),
                 db,
                 api: trae_api::TraeApi::new(),
                 checkin_lock: tokio::sync::Mutex::new(()),

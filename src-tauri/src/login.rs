@@ -199,7 +199,7 @@ pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Res
                     }
                 };
                 log::info!("内嵌登录成功: uid={}", account.uid);
-                let _ = webview2_probe::delete_all_cookies(app);
+                // 保留 Cookie：豆包 SSO 登录态是后续静默重登的前提，窗口关闭不影响持久化配置
                 let _ = window.close();
                 let _ = paths::ensure_dirs();
                 return Ok(account);
@@ -211,6 +211,84 @@ pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Res
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
+}
+
+/// 静默重登：Session Cookie 过期后，用持久化的 WebView 登录态自动换取新凭据。
+///
+/// 打开一个不可见窗口访问 trae.cn（不清理 Cookie/localStorage），若豆包 SSO 会话仍有效，
+/// 页面会自动签发新的 Cloud-IDE-Token 与 X-Cloudide-Session；轮询读取并校验 uid
+/// 与目标账号一致后写回数据库。SSO 已失效时超时返回错误，由调用方标记 needs_login 提醒用户。
+pub async fn relogin_silent(app: &AppHandle, db: &Db, account: &Account) -> Result<(), String> {
+    use std::sync::OnceLock;
+    // 多账号同时签到会并发触发重登，串行执行避免窗口互相覆盖同一份 Cookie
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+
+    if app.get_webview_window("login").is_some() {
+        return Err("登录窗口已打开，跳过静默重登".into());
+    }
+    let label = "login-silent";
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.close();
+    }
+    log::info!("开始静默重登: remark={} uid={}", account.remark, account.uid);
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        label,
+        tauri::WebviewUrl::External(LOGIN_URL.parse().unwrap()),
+    )
+    .title("正在恢复登录")
+    .visible(false)
+    .inner_size(480.0, 720.0)
+    .build()
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = webview2_probe::install_same_window_handler_in(app, label) {
+        log::warn!("静默重登窗口注册新窗口处理器失败: {e}");
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let outcome = loop {
+        // 用户手动打开登录窗口时让路，避免两个窗口争用同一份 Cookie
+        if app.get_webview_window("login").is_some() {
+            break Err("用户已打开登录窗口，中止静默重登".to_string());
+        }
+        if app.get_webview_window(label).is_none() {
+            break Err("静默重登窗口已被关闭".to_string());
+        }
+        let token = webview2_probe::execute_script_in(app, label, "localStorage.getItem('Cloud-IDE-Token')")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Option<String>>(&raw).ok().flatten());
+        let session = webview2_probe::read_cookie_in(app, label, LOGIN_URL, COOKIE_NAME)
+            .ok()
+            .flatten();
+        if let (Some(token), Some(session)) = (token, session) {
+            if token.len() >= 40 && !session.is_empty() {
+                match jwt::parse_uid(&token) {
+                    Some(uid) if uid == account.uid => {
+                        db.update_credentials(&account.id, &token, Some(&session))?;
+                        db.update_status(&account.id, "ready", None, None)?;
+                        log::info!("静默重登成功: remark={} uid={}", account.remark, account.uid);
+                        break Ok(());
+                    }
+                    Some(uid) => {
+                        // 持久化登录态属于其他账号，继续等待也不会改变，直接失败
+                        break Err(format!("当前登录态属于其他账号({uid})，无法自动恢复"));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            break Err("静默重登超时，豆包登录态已失效".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    };
+    let _ = window.close();
+    match &outcome {
+        Ok(()) => log::info!("静默重登结束: remark={} 结果=成功", account.remark),
+        Err(e) => log::warn!("静默重登结束: remark={} 结果=失败({})", account.remark, e),
+    }
+    outcome
 }
 
 #[cfg(test)]

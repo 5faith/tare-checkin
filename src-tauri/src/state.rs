@@ -2,6 +2,8 @@ use crate::db::Db;
 use crate::trae_api::TraeApi;
 
 pub struct AppState {
+    /// 供静默重登等场景创建窗口、发送通知使用
+    pub app: tauri::AppHandle,
     pub db: Db,
     pub api: TraeApi,
     pub checkin_lock: tokio::sync::Mutex<()>,

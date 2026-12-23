@@ -48,8 +48,28 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             }
             Err(e) => {
                 log::warn!("JWT 刷新失败: remark={} err={}", account.remark, e.message);
-                let _ = state.db.update_status(&account.id, "needs_login", None, Some(&e.message));
-                return fail(&account.id, "登录已失效，请重新登录", None, Some(e.message));
+                // Session 已过期，JWT 无法再续：尝试用持久化 WebView 登录态静默重登一次
+                match crate::login::relogin_silent(&state.app, &state.db, &account).await {
+                    Ok(()) => {
+                        match state.db.get_credentials(&account.id).ok().flatten() {
+                            Some((new_jwt, _)) => {
+                                log::info!("静默重登成功，继续签到: remark={}", account.remark);
+                                jwt = new_jwt;
+                            }
+                            None => {
+                                let msg = "静默重登后未读取到凭据".to_string();
+                                let _ = state.db.update_status(&account.id, "needs_login", None, Some(&msg));
+                                notify_needs_login(&state.app, &account.remark);
+                                return fail(&account.id, "登录已失效，请重新登录", None, Some(msg));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = state.db.update_status(&account.id, "needs_login", None, Some(&err));
+                        notify_needs_login(&state.app, &account.remark);
+                        return fail(&account.id, "登录已失效，请重新登录", None, Some(err));
+                    }
+                }
             }
         }
     }
@@ -225,6 +245,20 @@ pub fn notify_summary(app: &tauri::AppHandle, results: &[CheckinResult]) {
         .show()
     {
         log::warn!("发送系统通知失败: {e}");
+    }
+}
+
+/// 登录失效且静默重登失败时提醒用户手动处理；通知失败不影响签到流程。
+pub fn notify_needs_login(app: &tauri::AppHandle, remark: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title("需要重新登录 Trae")
+        .body(format!("账号「{remark}」登录已失效，请打开应用重新登录"))
+        .show()
+    {
+        log::warn!("发送登录失效通知失败: {e}");
     }
 }
 
