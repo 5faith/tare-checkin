@@ -49,14 +49,14 @@ pnpm install
 pnpm tauri build --no-bundle
 ```
 
-产物为 `src-tauri/target/release/tare-checkin.exe`。将其重命名为 `TraeCheckin.exe` 放到任意目录即可运行；首次启动会在同目录创建 `data/`（数据库与 WebView2 数据）和 `logs/`。
+产物为 `src-tauri/target/release/tare-checkin.exe`，直接放到任意目录即可运行；首次启动会在同目录创建 `data/`（数据库与 WebView2 数据）和 `logs/`。
 
 ## 发布
 
 推送 `v*` 格式的 tag 会触发 GitHub Actions（`.github/workflows/release.yml`），在 `windows-latest` 上构建便携版并生成：
 
 ```
-TraeCheckin-<tag>-windows-x64-portable.zip
+tare-checkin-<tag>-windows-x64-portable.zip
 ```
 
 该 zip 会自动附加到对应的 GitHub Release。
