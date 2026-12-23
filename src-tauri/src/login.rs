@@ -7,7 +7,7 @@ use crate::webview2_probe;
 use chrono::Utc;
 use std::collections::HashSet;
 use std::path::Path;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 const LOGIN_URL: &str = "https://www.trae.cn/";
