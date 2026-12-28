@@ -13,25 +13,87 @@ const RANGES: { value: UsageRange; label: string }[] = [
   { value: "30d", label: "30 天" },
 ];
 
+/** 本地日期转 YYYY-MM-DD，避免 toISOString 的时区偏移 */
+function localDate(d: Date) {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+const today = localDate(new Date());
 const range = ref<UsageRange>("today");
-const cacheKey = computed(() => store.key(props.account.id, range.value));
+// 锚点日期：今日/7 天/30 天都以它为止，默认今天
+const date = ref(today);
+
+// 自绘日历：点一下打开、再点一下关闭，便于控制交互与样式
+const pickerOpen = ref(false);
+const viewMonth = ref(new Date());
+
+/** 打开时定位到所选日期所在月份 */
+function togglePicker() {
+  if (pickerOpen.value) {
+    pickerOpen.value = false;
+    return;
+  }
+  const [y, m] = date.value.split("-").map(Number);
+  viewMonth.value = new Date(y, (m || 1) - 1, 1);
+  pickerOpen.value = true;
+}
+
+function shiftMonth(delta: number) {
+  viewMonth.value = new Date(viewMonth.value.getFullYear(), viewMonth.value.getMonth() + delta, 1);
+}
+
+/** 周一开头的 7 列日期格，月初前的空位为 null */
+const calendarDays = computed<(string | null)[]>(() => {
+  const first = viewMonth.value;
+  const offset = (first.getDay() + 6) % 7;
+  const total = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const cells: (string | null)[] = Array(offset).fill(null);
+  for (let i = 1; i <= total; i += 1) {
+    cells.push(localDate(new Date(first.getFullYear(), first.getMonth(), i)));
+  }
+  return cells;
+});
+
+const monthLabel = computed(
+  () => `${viewMonth.value.getFullYear()}-${String(viewMonth.value.getMonth() + 1).padStart(2, "0")}`,
+);
+
+/** 不允许翻到未来月份 */
+const canNextMonth = computed(() => {
+  const [y, m] = today.split("-").map(Number);
+  const current = viewMonth.value;
+  return current.getFullYear() < y || (current.getFullYear() === y && current.getMonth() < m - 1);
+});
+
+function pickDate(day: string) {
+  date.value = day;
+  pickerOpen.value = false;
+}
+const cacheKey = computed(() => store.key(props.account.id, range.value, date.value));
 const data = computed(() => store.cache[cacheKey.value]);
 const loading = computed(() => store.loading[cacheKey.value] ?? false);
 const error = computed(() => store.errors[cacheKey.value] ?? "");
 
 // 有缓存时先展示旧数据，同时后台刷新；无缓存时才显示加载中
 function load(force = false) {
-  store.load(props.account.id, range.value, force);
+  store.load(props.account.id, range.value, date.value, force);
 }
 
 onMounted(() => load(!!data.value));
-watch(range, () => load(!!data.value));
+watch([range, date], () => load(!!data.value));
+
+/** 把当前范围换算成 MM-DD 区间文案，配合日期选择器看清实际统计的区间 */
+const rangeText = computed(() => {
+  const days = range.value === "today" ? 1 : range.value === "7d" ? 7 : 30;
+  const [y, m, d] = date.value.split("-").map(Number);
+  const end = new Date(y, (m || 1) - 1, d || 1);
+  const start = new Date(end.getTime() - (days - 1) * 86400000);
+  const short = (v: Date) => localDate(v).slice(5);
+  return days === 1 ? `${short(end)} 当天` : `${short(start)} ~ ${short(end)}`;
+});
 
 const maxBucket = computed(() => Math.max(0.001, ...(data.value?.buckets.map(b => b.credits) ?? [])));
-const hasTokens = computed(() => {
-  const t = data.value?.tokens;
-  return !!t && t.input + t.output + t.cache_read + t.cache_write > 0;
-});
 
 function fmt(n: number) {
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
@@ -68,6 +130,44 @@ function compact(n: number) {
         </button>
       </div>
 
+      <div class="usage-date">
+        <div class="usage-date-field">
+          <button type="button" class="usage-date-btn" :class="{ open: pickerOpen }" @click="togglePicker">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="16" rx="2" />
+              <path d="M3 10h18M8 3v4M16 3v4" />
+            </svg>
+            <span>{{ date }}</span>
+          </button>
+
+          <div v-if="pickerOpen" class="usage-calendar-mask" @click="pickerOpen = false"></div>
+          <div v-if="pickerOpen" class="usage-calendar">
+            <div class="usage-calendar-head">
+              <button type="button" @click="shiftMonth(-1)">‹</button>
+              <span>{{ monthLabel }}</span>
+              <button type="button" :disabled="!canNextMonth" @click="shiftMonth(1)">›</button>
+            </div>
+            <div class="usage-calendar-week">
+              <span v-for="w in ['一', '二', '三', '四', '五', '六', '日']" :key="w">{{ w }}</span>
+            </div>
+            <div class="usage-calendar-grid">
+              <button
+                v-for="(day, i) in calendarDays"
+                :key="i"
+                type="button"
+                :disabled="!day || day > today"
+                :class="{ selected: day === date }"
+                @click="day && pickDate(day)"
+              >
+                {{ day ? Number(day.slice(8)) : "" }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <span class="hint">{{ rangeText }}</span>
+        <button v-if="date !== today" class="usage-today-btn" @click="date = today">回到今天</button>
+      </div>
+
       <p v-if="error" class="error">{{ error }}</p>
       <div v-if="!data && loading" class="hint">加载中…</div>
 
@@ -78,19 +178,14 @@ function compact(n: number) {
             <span>消耗积分</span>
           </div>
           <div class="usage-stat">
-            <strong>{{ data.session_count }}</strong>
-            <span>用量记录</span>
+            <strong>{{ data.project_count }}</strong>
+            <span>项目数</span>
           </div>
           <div v-if="data.avg_daily_credits !== null" class="usage-stat">
             <strong>{{ fmt(data.avg_daily_credits) }}</strong>
             <span>日均消耗</span>
           </div>
         </div>
-
-        <p v-if="hasTokens" class="hint usage-tokens">
-          Token：输入 {{ data.tokens.input }} · 输出 {{ data.tokens.output }} · 缓存读
-          {{ data.tokens.cache_read }} · 缓存写 {{ data.tokens.cache_write }}
-        </p>
 
         <div class="usage-chart">
           <div class="usage-yaxis">
@@ -106,7 +201,7 @@ function compact(n: number) {
                   v-for="b in data.buckets"
                   :key="b.label"
                   class="usage-slot"
-                  :title="`${b.label}：${fmt(b.credits)} 积分 · ${b.sessions} 条`"
+                  :title="`${b.label}：${fmt(b.credits)} 积分 · ${b.projects} 个项目`"
                 >
                   <div class="usage-bar-area">
                     <span v-if="b.credits > 0" class="usage-value">{{ compact(b.credits) }}</span>
@@ -124,7 +219,7 @@ function compact(n: number) {
           <ul>
             <li v-for="m in data.models" :key="m.name">
               <span>{{ m.name }}</span>
-              <span>{{ fmt(m.credits) }} 积分 · {{ m.sessions }} 条</span>
+              <span>{{ fmt(m.credits) }} 积分 · {{ m.projects }} 个项目</span>
             </li>
             <li v-if="!data.models.length" class="hint">该区间暂无用量</li>
           </ul>

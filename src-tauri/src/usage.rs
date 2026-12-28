@@ -1,82 +1,78 @@
-use crate::model::{ModelUsage, TokenUsage, UsageBucket, UsageSummary};
-use crate::trae_api::UsageRecord;
+use crate::model::{ModelUsage, UsageBucket, UsageSummary};
+use crate::trae_api::{PrimaryUsageItem, UsageDetailItem};
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use std::collections::HashMap;
 
 const TOP_MODELS: usize = 5;
 
-/// 将用量记录按范围聚合成看板数据。
-/// - today：按小时分桶，只统计本地当天
-/// - 7d/30d：按自然日分桶，含今天
-pub fn aggregate(
-    range: &str,
-    start_date: NaiveDate,
-    today: NaiveDate,
-    now_hour: u32,
-    records: &[UsageRecord],
-) -> UsageSummary {
-    let days = (today - start_date).num_days() + 1;
-    let (labels, mut bucket_credits, mut bucket_sessions, day_index) = if range == "today" {
-        let labels: Vec<String> = (0..=now_hour.min(23)).map(|h| format!("{h:02}")).collect();
-        let credits = vec![0.0; labels.len()];
-        let sessions = vec![0; labels.len()];
-        (labels, credits, sessions, HashMap::new())
-    } else {
-        let labels: Vec<String> = (0..days)
-            .map(|i| (start_date + chrono::Duration::days(i)).format("%m-%d").to_string())
-            .collect();
-        let credits = vec![0.0; labels.len()];
-        let sessions = vec![0; labels.len()];
-        let index = labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| (label.clone(), i))
-            .collect();
-        (labels, credits, sessions, index)
+/// 把范围换算成起止日期（含首尾）。`end` 是锚点日期，默认是今天；
+/// 选了历史日期时，今日/7 天/30 天都以该日期为终点。
+pub fn resolve_range(range: &str, end: NaiveDate) -> Result<(NaiveDate, NaiveDate), String> {
+    let start = match range {
+        "today" => end,
+        "7d" => end - chrono::Duration::days(6),
+        "30d" => end - chrono::Duration::days(29),
+        _ => return Err("range 必须是 today、7d 或 30d".into()),
     };
+    Ok((start, end))
+}
 
-    let mut total_credits = 0.0;
-    let mut session_count = 0u32;
-    let mut tokens = TokenUsage::default();
-    let mut models: HashMap<String, (f64, u32)> = HashMap::new();
+/// 7 天/30 天：逐日汇总接口给每日消耗，首层聚合给项目数与模型分布。
+/// `project_count` 用首层聚合接口返回的 total，避免翻页缺失时少算。
+/// 柱子按日期降序排列，最左侧是当天。
+pub fn summarize_daily(
+    range: &str,
+    daily: &[(NaiveDate, f64)],
+    primaries: &[PrimaryUsageItem],
+    project_count: u32,
+) -> UsageSummary {
+    let buckets: Vec<UsageBucket> = daily
+        .iter()
+        .rev()
+        .map(|(date, credits)| UsageBucket {
+            label: date.format("%m-%d").to_string(),
+            credits: *credits,
+            projects: 0,
+        })
+        .collect();
+    let total_credits: f64 = daily.iter().map(|(_, credits)| credits).sum();
+    let days = daily.len().max(1);
+    UsageSummary {
+        range: range.into(),
+        total_credits,
+        project_count,
+        avg_daily_credits: (days > 1).then(|| total_credits / days as f64),
+        buckets,
+        models: models_from_primary(primaries),
+    }
+}
 
-    for record in records {
-        let Some(dt) = Local.timestamp_opt(record.usage_time, 0).single() else {
+/// 今日：总消耗来自汇总接口，小时分布来自明细的最近发生时间。
+pub fn summarize_today(
+    now_hour: u32,
+    total_credits: f64,
+    project_count: u32,
+    primaries: &[PrimaryUsageItem],
+    details: &[UsageDetailItem],
+) -> UsageSummary {
+    let labels: Vec<String> = (0..=now_hour.min(23)).map(|h| format!("{h:02}")).collect();
+    let mut credits = vec![0.0; labels.len()];
+    let mut projects = vec![0u32; labels.len()];
+
+    // 明细缺失时退回用首层聚合的最近发生时间，至少能看出消耗集中在哪个小时
+    let points: Vec<(i64, f64)> = if details.is_empty() {
+        primaries.iter().map(|p| (p.last_occurred_at, p.usage_amount)).collect()
+    } else {
+        details.iter().map(|d| (d.last_occurred_at, d.usage_amount)).collect()
+    };
+    for (occurred_at, amount) in points {
+        let Some(dt) = Local.timestamp_opt(occurred_at / 1000, 0).single() else {
             continue;
         };
-        let date = dt.date_naive();
-        if date < start_date || date > today {
-            continue;
-        }
-        total_credits += record.credits_float;
-        session_count += 1;
-        tokens.input += record.extra_info.input_token;
-        tokens.output += record.extra_info.output_token;
-        tokens.cache_read += record.extra_info.cache_read_token;
-        tokens.cache_write += record.extra_info.cache_write_token;
-
-        let name = if record.model_name.trim().is_empty() {
-            "未知模型".to_string()
-        } else {
-            record.model_name.clone()
-        };
-        let entry = models.entry(name).or_insert((0.0, 0));
-        entry.0 += record.credits_float;
-        entry.1 += 1;
-
-        let bucket = if range == "today" {
-            if date != today {
-                None
-            } else {
-                let hour = dt.hour() as usize;
-                (hour < bucket_credits.len()).then_some(hour)
-            }
-        } else {
-            day_index.get(&dt.format("%m-%d").to_string()).copied()
-        };
-        if let Some(i) = bucket {
-            bucket_credits[i] += record.credits_float;
-            bucket_sessions[i] += 1;
+        let hour = dt.hour() as usize;
+        if hour < credits.len() {
+            credits[hour] += amount;
+            projects[hour] += 1;
         }
     }
 
@@ -85,118 +81,167 @@ pub fn aggregate(
         .enumerate()
         .map(|(i, label)| UsageBucket {
             label,
-            credits: bucket_credits[i],
-            sessions: bucket_sessions[i],
+            credits: credits[i],
+            projects: projects[i],
         })
         .collect();
-
-    let mut model_list: Vec<(String, f64, u32)> = models
-        .into_iter()
-        .map(|(name, (credits, sessions))| (name, credits, sessions))
-        .collect();
-    model_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut model_usage: Vec<ModelUsage> = model_list
-        .iter()
-        .take(TOP_MODELS)
-        .map(|(name, credits, sessions)| ModelUsage {
-            name: name.clone(),
-            credits: *credits,
-            sessions: *sessions,
-        })
-        .collect();
-    if model_list.len() > TOP_MODELS {
-        let (credits, sessions) = model_list[TOP_MODELS..]
-            .iter()
-            .fold((0.0, 0), |(c, s), (_, credits, sessions)| (c + credits, s + sessions));
-        model_usage.push(ModelUsage {
-            name: "其他".into(),
-            credits,
-            sessions,
-        });
-    }
 
     UsageSummary {
-        range: range.into(),
+        range: "today".into(),
         total_credits,
-        session_count,
-        avg_daily_credits: (days > 1).then(|| total_credits / days as f64),
-        tokens,
+        project_count,
+        avg_daily_credits: None,
         buckets,
-        models: model_usage,
+        models: models_from_primary(primaries),
     }
+}
+
+/// 首层聚合里的模型分布。一个项目可能涉及多个模型，
+/// 该项目的消耗在这些模型间均摊，保证模型合计与总消耗一致。
+fn models_from_primary(primaries: &[PrimaryUsageItem]) -> Vec<ModelUsage> {
+    let mut map: HashMap<String, (f64, u32)> = HashMap::new();
+    for item in primaries {
+        let mut names: Vec<String> = Vec::new();
+        for model in &item.models {
+            let name = model.display();
+            if !name.is_empty() && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        if names.is_empty() {
+            let entry = map.entry("未知模型".to_string()).or_insert((0.0, 0));
+            entry.0 += item.usage_amount;
+            entry.1 += 1;
+            continue;
+        }
+        let share = item.usage_amount / names.len() as f64;
+        for name in names {
+            let entry = map.entry(name).or_insert((0.0, 0));
+            entry.0 += share;
+            entry.1 += 1;
+        }
+    }
+
+    let mut list: Vec<(String, f64, u32)> = map
+        .into_iter()
+        .map(|(name, (credits, projects))| (name, credits, projects))
+        .collect();
+    list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut models: Vec<ModelUsage> = list
+        .iter()
+        .take(TOP_MODELS)
+        .map(|(name, credits, projects)| ModelUsage {
+            name: name.clone(),
+            credits: *credits,
+            projects: *projects,
+        })
+        .collect();
+    if list.len() > TOP_MODELS {
+        let (credits, projects) = list[TOP_MODELS..]
+            .iter()
+            .fold((0.0, 0), |(c, p), (_, credits, projects)| (c + credits, p + projects));
+        models.push(ModelUsage { name: "其他".into(), credits, projects });
+    }
+    models
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ts(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
-        Local.with_ymd_and_hms(y, m, d, h, min, 0).unwrap().timestamp()
-    }
-
-    fn record(credits: f64, usage_time: i64, model: &str, input: i64, cache_read: i64) -> UsageRecord {
-        UsageRecord {
-            credits_float: credits,
-            usage_time,
-            model_name: model.into(),
-            extra_info: crate::trae_api::UsageExtra {
-                input_token: input,
-                output_token: 0,
-                cache_read_token: cache_read,
-                cache_write_token: 0,
-            },
-        }
-    }
+    use crate::trae_api::UsageModel;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
     }
 
+    fn ms(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
+        Local.with_ymd_and_hms(y, m, d, h, min, 0).unwrap().timestamp_millis()
+    }
+
+    fn primary(amount: f64, occurred_at: i64, models: &[&str]) -> PrimaryUsageItem {
+        PrimaryUsageItem {
+            primary_aggregation_id: "hash".into(),
+            primary_aggregation_type: 3,
+            primary_display_name: "项目".into(),
+            source_product: 1,
+            usage_amount: amount,
+            last_occurred_at: occurred_at,
+            models: models
+                .iter()
+                .map(|m| UsageModel { model: m.to_string(), model_display_name: String::new() })
+                .collect(),
+        }
+    }
+
+    fn detail(amount: f64, occurred_at: i64) -> UsageDetailItem {
+        UsageDetailItem {
+            usage_amount: amount,
+            first_occurred_at: occurred_at,
+            last_occurred_at: occurred_at,
+        }
+    }
+
     #[test]
-    fn today_buckets_by_hour_and_sums_tokens() {
-        let records = vec![
-            record(10.0, ts(2026, 12, 2, 9, 15), "A", 100, 0),
-            record(5.0, ts(2026, 12, 2, 9, 45), "A", 50, 0),
-            record(2.5, ts(2026, 12, 2, 10, 5), "B", 0, 30),
-            record(99.0, ts(2026, 12, 1, 23, 0), "A", 0, 0),
+    fn daily_buckets_follow_window_totals() {
+        let daily = vec![(date(2026, 12, 1), 4.0), (date(2026, 12, 2), 6.0)];
+        let primaries = vec![primary(10.0, ms(2026, 12, 2, 9, 0), &["A"])];
+        let summary = summarize_daily("7d", &daily, &primaries, 1);
+        assert_eq!(summary.buckets.len(), 2);
+        // 日期降序：最左侧是当天
+        assert_eq!(summary.buckets[0].label, "12-02");
+        assert_eq!(summary.buckets[1].label, "12-01");
+        assert!((summary.total_credits - 10.0).abs() < 0.001);
+        assert!((summary.avg_daily_credits.unwrap() - 5.0).abs() < 0.001);
+        assert_eq!(summary.project_count, 1);
+    }
+
+    #[test]
+    fn resolve_range_uses_anchor_as_end() {
+        let anchor = date(2026, 12, 10);
+        assert_eq!(resolve_range("today", anchor).unwrap(), (anchor, anchor));
+        assert_eq!(resolve_range("7d", anchor).unwrap(), (date(2026, 12, 4), anchor));
+        assert_eq!(resolve_range("30d", anchor).unwrap(), (date(2026, 11, 11), anchor));
+        assert!(resolve_range("90d", anchor).is_err());
+    }
+
+    #[test]
+    fn today_buckets_by_detail_hour() {
+        let details = vec![
+            detail(10.0, ms(2026, 12, 2, 9, 15)),
+            detail(5.0, ms(2026, 12, 2, 9, 45)),
+            detail(2.5, ms(2026, 12, 2, 10, 5)),
         ];
-        let summary = aggregate("today", date(2026, 12, 2), date(2026, 12, 2), 10, &records);
-        assert_eq!(summary.session_count, 3);
-        assert!((summary.total_credits - 17.5).abs() < 0.001);
-        assert!(summary.avg_daily_credits.is_none());
+        let primaries = vec![primary(17.5, ms(2026, 12, 2, 10, 5), &["A"])];
+        let summary = summarize_today(10, 17.5, 1, &primaries, &details);
         assert_eq!(summary.buckets.len(), 11);
         assert!((summary.buckets[9].credits - 15.0).abs() < 0.001);
-        assert_eq!(summary.buckets[9].sessions, 2);
+        assert_eq!(summary.buckets[9].projects, 2);
         assert!((summary.buckets[10].credits - 2.5).abs() < 0.001);
-        assert_eq!(summary.models[0].name, "A");
-        assert_eq!(summary.models[0].sessions, 2);
-        assert_eq!(summary.tokens.input, 150);
-        assert_eq!(summary.tokens.cache_read, 30);
+        assert!((summary.total_credits - 17.5).abs() < 0.001);
+        assert!(summary.avg_daily_credits.is_none());
     }
 
     #[test]
-    fn seven_days_fills_natural_day_buckets() {
-        let records = vec![
-            record(4.0, ts(2026, 12, 1, 10, 0), "A", 0, 0),
-            record(6.0, ts(2026, 12, 2, 11, 0), "A", 0, 0),
-            record(100.0, ts(2026, 11, 30, 10, 0), "A", 0, 0),
-        ];
-        let summary = aggregate("7d", date(2026, 12, 1), date(2026, 12, 2), 12, &records);
-        assert_eq!(summary.session_count, 2);
-        assert_eq!(summary.buckets.len(), 2);
-        assert_eq!(summary.buckets[0].label, "12-01");
-        assert_eq!(summary.buckets[1].label, "12-02");
-        assert!((summary.avg_daily_credits.unwrap() - 5.0).abs() < 0.001);
+    fn today_falls_back_to_primary_when_detail_missing() {
+        let primaries = vec![primary(3.0, ms(2026, 12, 2, 8, 30), &["A"])];
+        let summary = summarize_today(12, 3.0, 1, &primaries, &[]);
+        assert!((summary.buckets[8].credits - 3.0).abs() < 0.001);
     }
 
     #[test]
-    fn model_list_keeps_top_five_and_other() {
-        let records: Vec<_> = (1..=6)
-            .map(|i| record(i as f64, ts(2026, 12, 2, 9, 0), &format!("M{i}"), 0, 0))
+    fn models_split_project_usage_and_keep_top_five() {
+        let mut primaries: Vec<_> = (1..=6)
+            .map(|i| primary(i as f64, ms(2026, 12, 2, 9, 0), &[&format!("M{i}")]))
             .collect();
-        let summary = aggregate("today", date(2026, 12, 2), date(2026, 12, 2), 9, &records);
+        primaries.push(primary(10.0, ms(2026, 12, 2, 9, 0), &["X", "Y"]));
+        let summary = summarize_daily("7d", &[(date(2026, 12, 2), 31.0)], &primaries, 7);
+        // X/Y 均摊 10 积分后各 5 分，M6=6 分排第一
+        assert_eq!(summary.models[0].name, "M6");
+        let x = summary.models.iter().find(|m| m.name == "X").unwrap();
+        assert!((x.credits - 5.0).abs() < 0.001);
         assert_eq!(summary.models.len(), 6);
         assert_eq!(summary.models[5].name, "其他");
-        assert!((summary.models[5].credits - 1.0).abs() < 0.001);
+        // Top5 合计 25 分，剩余 M1+M2+M3 共 6 分归入其他
+        assert!((summary.models[5].credits - 6.0).abs() < 0.001);
     }
 }

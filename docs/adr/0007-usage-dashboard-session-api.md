@@ -2,7 +2,7 @@
 
 Trae 的用量接口只提供按对话分组的明细（`credits_float`、`usage_time`、`model_name`、`extra_info`），不提供区间汇总；分页上限 50 条，最近 30 天约 488 条，且响应包含 `user_input_preview`。我们为每个账号提供“用量看板”：后端分页拉取明细并按本地自然日聚合，前端按“今日 / 7 天 / 30 天”按需加载并内存缓存；看板以额度消耗为主要指标，Token 仅在接口返回非零时展示，不展示或存储提问预览，不持久化用量数据，也不展示货币金额（币种不明确）。
 
-**Status**: accepted
+**Status**: superseded by ADR-0008
 
 ## Considered Options
 

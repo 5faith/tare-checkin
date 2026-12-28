@@ -8,7 +8,9 @@ export const api = {
   checkinAccount: (id: string) => invoke<CheckinResult>("checkin_account", { id }),
   checkinAll: () => invoke<CheckinResult[]>("checkin_all"),
   getBalance: (id: string) => invoke<number>("get_balance", { id }),
-  getUsage: (id: string, range: UsageRange) => invoke<UsageSummary>("get_usage", { id, range }),
+  /** endDate 为锚点日期（YYYY-MM-DD），不传表示今天 */
+  getUsage: (id: string, range: UsageRange, endDate?: string) =>
+    invoke<UsageSummary>("get_usage", { id, range, endDate: endDate ?? null }),
   getCreditsHistory: (id: string) => invoke<CreditPack[]>("get_credits_history", { id }),
   getHistory: (accountId: string, month: string) => invoke<RecordView[]>("get_history", { accountId, month }),
   setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),

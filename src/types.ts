@@ -35,31 +35,24 @@ export interface ScheduleConfig {
 
 export type UsageRange = "today" | "7d" | "30d";
 
-export interface TokenUsage {
-  input: number;
-  output: number;
-  cache_read: number;
-  cache_write: number;
-}
-
 export interface UsageBucket {
   label: string;
   credits: number;
-  sessions: number;
+  projects: number;
 }
 
 export interface ModelUsage {
   name: string;
   credits: number;
-  sessions: number;
+  projects: number;
 }
 
 export interface UsageSummary {
   range: UsageRange;
   total_credits: number;
-  session_count: number;
+  /** 项目数（用量接口的首层聚合条数） */
+  project_count: number;
   avg_daily_credits: number | null;
-  tokens: TokenUsage;
   buckets: UsageBucket[];
   models: ModelUsage[];
 }

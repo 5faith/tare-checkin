@@ -43,20 +43,12 @@ pub struct CheckinResult {
 pub struct UsageSummary {
     pub range: String,
     pub total_credits: f64,
-    pub session_count: u32,
+    /// 项目数（首层聚合条数）
+    pub project_count: u32,
     /// 仅 7 天/30 天范围提供；今日为 None
     pub avg_daily_credits: Option<f64>,
-    pub tokens: TokenUsage,
     pub buckets: Vec<UsageBucket>,
     pub models: Vec<ModelUsage>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct TokenUsage {
-    pub input: i64,
-    pub output: i64,
-    pub cache_read: i64,
-    pub cache_write: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,14 +56,14 @@ pub struct UsageBucket {
     /// 今日为小时（00、01…），7/30 天为日期（MM-DD）
     pub label: String,
     pub credits: f64,
-    pub sessions: u32,
+    pub projects: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelUsage {
     pub name: String,
     pub credits: f64,
-    pub sessions: u32,
+    pub projects: u32,
 }
 
 #[derive(Debug, Serialize)]

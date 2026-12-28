@@ -68,29 +68,75 @@ pub async fn checkin_all(
     Ok(results)
 }
 
-/// 查询单账号用量看板：后端分页拉全量记录后按范围聚合，前端只需展示。
+/// 翻页取区间内的首层聚合（项目维度），用于项目数与模型分布。
+/// 翻页只能用响应里的 next_cursor，page_num 大于 1 会被接口判为参数错误。
+async fn fetch_primaries(
+    state: &State<'_, AppState>,
+    jwt: &str,
+    device_id: &str,
+    start_date: &str,
+    end_date: &str,
+) -> Result<(Vec<crate::trae_api::PrimaryUsageItem>, u32), String> {
+    let mut items = Vec::new();
+    let mut total = 0u32;
+    let mut cursor: Option<String> = None;
+    let mut pages = 0u32;
+    loop {
+        let resp = state
+            .api
+            .usage_primary(jwt, device_id, start_date, end_date, cursor.as_deref())
+            .await
+            .map_err(|e| e.message)?;
+        pages += 1;
+        if pages == 1 {
+            total = resp.total;
+        }
+        let has_more = resp.has_more;
+        let next_cursor = resp.next_cursor;
+        items.extend(resp.items);
+        if !has_more {
+            break;
+        }
+        let Some(next) = next_cursor else { break };
+        if pages >= 50 {
+            log::warn!("用量聚合翻页达到上限，提前结束: 已取={}", items.len());
+            break;
+        }
+        cursor = Some(next);
+        // 翻页之间稍作间隔，降低触发风控的概率
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    let count = total.max(items.len() as u32);
+    Ok((items, count))
+}
+
+/// 查询单账号用量看板。走官方网页同源的用量接口：
+/// 区间总量用 window，项目数/模型用 primary，当日小时分布用 detail。
+/// `end_date` 为锚点日期（YYYY-MM-DD），空或 None 表示今天。
 #[tauri::command]
 pub async fn get_usage(
     state: State<'_, AppState>,
     id: String,
     range: String,
+    end_date: Option<String>,
 ) -> Result<crate::model::UsageSummary, String> {
-    use chrono::{TimeZone, Timelike};
-    log::info!("查询用量看板: id={} range={}", id, range);
+    use chrono::Timelike;
+    log::info!("查询用量看板: id={} range={} end_date={:?}", id, range, end_date);
     let now = chrono::Local::now();
     let today = now.date_naive();
-    let start_date = match range.as_str() {
-        "today" => today,
-        "7d" => today - chrono::Duration::days(6),
-        "30d" => today - chrono::Duration::days(29),
-        _ => return Err("range 必须是 today、7d 或 30d".into()),
+    let anchor = match end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .map_err(|_| "日期格式必须是 YYYY-MM-DD".to_string())?,
+        None => today,
     };
-    let start = chrono::Local
-        .from_local_datetime(&start_date.and_hms_opt(0, 0, 0).unwrap())
-        .earliest()
-        .ok_or("无法计算时间范围")?
-        .timestamp();
-    let end = now.timestamp();
+    if anchor > today {
+        return Err("不能选择未来日期".into());
+    }
+    let (start_date, end_date) = crate::usage::resolve_range(&range, anchor)?;
+    let end_str = end_date.format("%Y-%m-%d").to_string();
+    let start_str = start_date.format("%Y-%m-%d").to_string();
+    // 选历史日期时按整天展示小时分布
+    let now_hour = if end_date == today { now.hour() } else { 23 };
 
     let account = state
         .db
@@ -115,37 +161,77 @@ pub async fn get_usage(
         }
     }
 
-    let mut records = Vec::new();
-    let mut page = 1u32;
-    loop {
-        let resp = state
+    let device_id = account.device_id.as_str();
+    let summary = if range == "today" {
+        let (primaries, primary_total) =
+            fetch_primaries(&state, &jwt, device_id, &end_str, &end_str).await?;
+        // 明细只用于小时分布，查询失败时退回首层聚合的最近发生时间
+        let mut details = Vec::new();
+        for item in &primaries {
+            let mut cursor: Option<String> = None;
+            let mut pages = 0u32;
+            loop {
+                let page = match state
+                    .api
+                    .usage_detail(&jwt, device_id, item, &end_str, &end_str, cursor.as_deref())
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(e) => {
+                        log::warn!("用量明细查询失败，跳过小时分布: id={} err={}", id, e.message);
+                        break;
+                    }
+                };
+                pages += 1;
+                let has_more = page.has_more;
+                details.extend(page.items);
+                let Some(next) = page.next_cursor else { break };
+                // 单项目明细翻页设上限，避免异常数据拉取过多
+                if !has_more || pages >= 10 {
+                    break;
+                }
+                cursor = Some(next);
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        let total = state
             .api
-            .usage_sessions(&jwt, start, end, page)
+            .usage_window(&jwt, device_id, &end_str, &end_str)
             .await
             .map_err(|e| e.message)?;
-        let total = resp.total;
-        if resp.sessions.is_empty() {
-            break;
+        crate::usage::summarize_today(now_hour, total, primary_total, &primaries, &details)
+    } else {
+        // 逐日调用汇总接口，保证每日柱与网页看板一致
+        let mut daily = Vec::new();
+        let mut day = start_date;
+        while day <= end_date {
+            let date = day.format("%Y-%m-%d").to_string();
+            let amount = state
+                .api
+                .usage_window(&jwt, device_id, &date, &date)
+                .await
+                .map_err(|e| e.message)?;
+            daily.push((day, amount));
+            day += chrono::Duration::days(1);
+            if day <= end_date {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
-        records.extend(resp.sessions);
-        if records.len() as u32 >= total {
-            break;
-        }
-        page += 1;
-        if page > 100 {
-            log::warn!("用量分页达到上限，提前结束: id={} 已取={}", id, records.len());
-            break;
-        }
-        // 分页请求之间稍作间隔，降低触发风控的概率
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
+        let (primaries, primary_total) =
+            fetch_primaries(&state, &jwt, device_id, &start_str, &end_str).await?;
+        crate::usage::summarize_daily(&range, &daily, &primaries, primary_total)
+    };
+
     log::info!(
-        "用量看板查询完成: remark={} range={} 记录数={}",
+        "用量看板查询完成: remark={} range={} 至={} 积分={} 项目数={}",
         account.remark,
         range,
-        records.len()
+        end_str,
+        summary.total_credits,
+        summary.project_count
     );
-    Ok(crate::usage::aggregate(&range, start_date, today, now.hour(), &records))
+    Ok(summary)
 }
 
 #[tauri::command]
