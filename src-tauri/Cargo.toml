@@ -18,7 +18,7 @@ tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json", "gzip"] }
-tokio = { version = "1", features = ["time", "sync", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "rt-multi-thread", "net", "io-util"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = "0.4"
 rand = "0.8"
@@ -28,6 +28,8 @@ regex = "1"
 log = "0.4"
 simplelog = "0.12"
 uuid = { version = "1", features = ["v4"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+url = "2"
 webview2-com = "0.39"
 windows-core = "0.62"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com"] }

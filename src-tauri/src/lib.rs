@@ -12,9 +12,13 @@ pub mod schedule;
 pub mod security;
 pub mod state;
 pub mod trae_api;
+pub mod trae_auth;
 pub mod tray;
 pub mod usage;
 pub mod webview2_probe;
+pub mod workbuddy_api;
+pub mod workbuddy_auth;
+pub mod workbuddy_usage;
 
 use tauri::Manager;
 
@@ -37,6 +41,7 @@ pub fn run() {
                 app: app.handle().clone(),
                 db,
                 api: trae_api::TraeApi::new(),
+                wb_api: workbuddy_api::WorkBuddyApi::new(),
                 checkin_lock: tokio::sync::Mutex::new(()),
                 schedule_notify: tokio::sync::Notify::new(),
             };
@@ -58,7 +63,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_accounts,
             commands::login_account,
-            commands::import_local_account,
             commands::checkin_account,
             commands::checkin_all,
             commands::get_balance,

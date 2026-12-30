@@ -44,6 +44,10 @@ pub fn summarize_daily(
         avg_daily_credits: (days > 1).then(|| total_credits / days as f64),
         buckets,
         models: models_from_primary(primaries),
+        detail_available: true,
+        notice: None,
+        quota: None,
+        quota_packages: Vec::new(),
     }
 }
 
@@ -93,6 +97,10 @@ pub fn summarize_today(
         avg_daily_credits: None,
         buckets,
         models: models_from_primary(primaries),
+        detail_available: true,
+        notice: None,
+        quota: None,
+        quota_packages: Vec::new(),
     }
 }
 

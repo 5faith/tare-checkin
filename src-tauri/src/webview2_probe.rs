@@ -163,22 +163,43 @@ pub fn install_same_window_handler_in(app: &AppHandle, label: &str) -> Result<()
         .map_err(|e| e.to_string())
 }
 
-/// 清空登录窗口的全部 Cookie，便于重新登录另一个账号。
-pub fn delete_all_cookies(app: &AppHandle) -> Result<(), String> {
-    let window = app.get_webview_window("login").ok_or("登录窗口不存在")?;
+/// 清理指定 URI 下的 Cookie（保留其它域名的登录态，避免影响 WorkBuddy 静默重登）。
+pub fn delete_cookies_for_uri_in(app: &AppHandle, label: &str, uri: &str) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let uri = uri.to_string();
+    let window = app.get_webview_window(label).ok_or("登录窗口不存在")?;
     window
-        .with_webview(|platform| {
+        .with_webview(move |platform| {
             let result = (|| -> Result<(), String> {
                 let controller = platform.controller();
                 let core = unsafe { controller.CoreWebView2() }.map_err(|e| e.to_string())?;
                 let core2: ICoreWebView2_2 = core.cast().map_err(|e| e.to_string())?;
                 let manager = unsafe { core2.CookieManager() }.map_err(|e| e.to_string())?;
-                unsafe { manager.DeleteAllCookies() }.map_err(|e| e.to_string())?;
+                let manager_cb = manager.clone();
+                let tx_cb = tx.clone();
+                let handler = GetCookiesCompletedHandler::create(Box::new(move |_hr, list: Option<ICoreWebView2CookieList>| {
+                    if let Some(list) = list {
+                        let mut count = 0u32;
+                        if unsafe { list.Count(&mut count) }.is_ok() {
+                            for i in 0..count {
+                                if let Ok(cookie) = unsafe { list.GetValueAtIndex(i) } {
+                                    let _ = unsafe { manager_cb.DeleteCookie(&cookie) };
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx_cb.send(Ok(()));
+                    Ok(())
+                }));
+                unsafe { manager.GetCookies(&HSTRING::from(uri), &handler) }
+                    .map_err(|e| e.to_string())?;
                 Ok(())
             })();
             if let Err(e) = result {
-                log::error!("清空 Cookie 失败: {e}");
+                let _ = tx.send(Err(e));
             }
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(3))
+        .map_err(|e| e.to_string())?
 }

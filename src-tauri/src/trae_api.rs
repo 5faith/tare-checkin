@@ -18,7 +18,7 @@ pub struct ApiStatus {
 }
 
 /// 一笔历史积分记录，对应 Trae 网页“历史积分明细”的一行。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreditPack {
     pub title: String,
     pub expire_time: i64,

@@ -1,273 +1,377 @@
 use crate::db::Db;
-use crate::device;
 use crate::jwt;
-use crate::model::Account;
-use crate::paths;
+use crate::model::{Account, AccountType, NewAccount, NewCredentials};
+use crate::trae_auth;
 use crate::webview2_probe;
-use chrono::Utc;
-use std::collections::HashSet;
-use std::path::Path;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use uuid::Uuid;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const LOGIN_URL: &str = "https://www.trae.cn/";
+const AUTHORIZE_URL: &str = "https://www.trae.cn/authorization";
+const COOKIE_URI: &str = "https://www.trae.cn";
 const COOKIE_NAME: &str = "X-Cloudide-Session";
+const LOGIN_WINDOW_LABEL: &str = "login";
+const SILENT_WINDOW_LABEL: &str = "login-silent";
+const PLUGIN_VERSION: &str = "2.3.24254";
+const IDE_VERSION: &str = "3.3.65";
+const DEVICE_BRAND: &str = "ASUS TUF Gaming A15 FA507RM_FA507RM";
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const SILENT_TIMEOUT: Duration = Duration::from_secs(25);
 
-pub struct LocalCreds {
-    pub token: Option<String>,
-    pub session: Option<String>,
-    pub device_id: Option<String>,
+fn str_field(v: &Value, a: &str, b: &str) -> Option<String> {
+    v.get(a)
+        .or_else(|| v.get(b))
+        .and_then(|x| match x {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
 }
 
-pub fn parse_storage_text(text: &str) -> LocalCreds {
-    let jwt_re = regex::Regex::new(r"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}").unwrap();
-    let dev_re = regex::Regex::new(r#""iCubeAuthInfo://icube-dc:(\d{8,})""#).unwrap();
-    // 原始字符串内含双引号，必须使用 r#"..."# 形式
-    let session_re = regex::Regex::new(r#"X-Cloudide-Session["\x00-\x20:=]+([A-Za-z0-9_\-.+:]{16,})"#).unwrap();
-    LocalCreds {
-        token: jwt_re.find(text).map(|m| m.as_str().to_string()),
-        device_id: dev_re.captures(text).map(|c| c[1].to_string()),
-        session: session_re.captures(text).map(|c| c[1].to_string()),
-    }
+async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+    let reason = if status == 200 { "OK" } else if status == 204 { "No Content" } else { "Not Found" };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
-pub async fn import_local(app: &AppHandle, db: &Db, remark: String) -> Result<Account, String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "找不到 %APPDATA%".to_string())?;
-    let names = ["TRAE", "TRAE CN", "TRAE SOLO CN", "Trae CN", "TRAE SOLO", "Trae"];
-    let mut creds = LocalCreds { token: None, session: None, device_id: None };
-    for name in names {
-        let dir = Path::new(&appdata).join(name);
-        if !dir.exists() {
-            continue;
-        }
-        for file in candidate_files(&dir) {
-            if let Ok(text) = read_text(&file) {
-                let hit = parse_storage_text(&text);
-                creds.device_id = creds.device_id.or(hit.device_id);
-                creds.session = creds.session.or(hit.session);
-                creds.token = creds.token.or(hit.token);
-            }
-            if creds.token.is_some() {
+/// 启动本地回调监听，返回端口与接收回调参数的通道。
+async fn start_callback_server(
+) -> Result<(u16, tokio::sync::oneshot::Receiver<Result<HashMap<String, String>, String>>), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("启动登录回调监听失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        loop {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(CALLBACK_TIMEOUT, listener.accept()).await
+            else {
                 break;
+            };
+            let mut buf = vec![0u8; 16384];
+            let n = match stream.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("/");
+            if method == "OPTIONS" {
+                respond(&mut stream, 204, "").await;
+                continue;
             }
-        }
-        if creds.token.is_some() {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            if path != "/authorize" {
+                respond(&mut stream, 404, "not found").await;
+                continue;
+            }
+            let params: HashMap<String, String> =
+                url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+            let body = "<!doctype html><meta charset=\"utf-8\"><title>Trae 登录</title><p>登录已完成，可以关闭此页面。</p>";
+            respond(&mut stream, 200, body).await;
+            if let Some(t) = tx.take() {
+                let _ = t.send(Ok(params));
+            }
             break;
         }
+    });
+    Ok((port, rx))
+}
+
+fn build_authorize_url(port: u16, device: &trae_auth::TraeDevice, trace_id: &str) -> Result<String, String> {
+    let callback = format!("http://127.0.0.1:{port}/authorize");
+    let mut url = url::Url::parse(AUTHORIZE_URL).map_err(|e| e.to_string())?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("login_version", "1")
+            .append_pair("auth_from", "solo")
+            .append_pair("login_channel", "native_ide")
+            .append_pair("plugin_version", PLUGIN_VERSION)
+            .append_pair("auth_type", "local")
+            .append_pair("client_id", "ono9krqynydwx5")
+            .append_pair("redirect", "0")
+            .append_pair("login_trace_id", trace_id)
+            .append_pair("auth_callback_url", &callback)
+            .append_pair("machine_id", &device.machine_id)
+            .append_pair("device_id", &device.device_id)
+            .append_pair("x_device_id", &device.device_id)
+            .append_pair("x_machine_id", &device.machine_id)
+            .append_pair("x_device_brand", DEVICE_BRAND)
+            .append_pair("x_device_type", "windows")
+            .append_pair("x_os_version", "Windows 10 Pro")
+            .append_pair("x_env", "")
+            .append_pair("x_app_version", IDE_VERSION)
+            .append_pair("x_app_type", "stable")
+            .append_pair("hide_saas_login", "false");
     }
-    let token = match creds.token {
-        Some(t) => t,
-        None => {
-            let session = creds.session.as_deref().ok_or("未找到本机客户端登录凭据，请改用内嵌登录")?;
-            let api = crate::trae_api::TraeApi::new();
-            api.get_user_token(session).await.map_err(|e| e.message)?
-        }
-    };
-    let uid = jwt::parse_uid(&token).ok_or("无法从 JWT 解析账号 ID")?;
-    let account = match db.find_by_uid(&uid)? {
-        Some(existing) => {
-            db.update_credentials(&existing.id, &token, creds.session.as_deref())?;
-            existing
-        }
-        None => {
-            let existing_ids: HashSet<String> = db.list_accounts()?.into_iter().map(|a| a.device_id).collect();
-            let device_id = creds.device_id.unwrap_or_else(|| device::generate_unique(&existing_ids));
-            let account = Account {
-                id: Uuid::new_v4().to_string(),
-                uid,
-                remark,
-                nickname: None,
-                device_id,
-                enabled: true,
-                created_at: Utc::now().timestamp(),
-                last_login_at: Some(Utc::now().timestamp()),
-                last_refresh_at: None,
-                last_status: "ready".into(),
-                cooldown_until: None,
-                last_message: None,
-            };
-            db.insert_account(&account, &token, creds.session.as_deref().unwrap_or(""))?;
-            account
-        }
-    };
-    let _ = app;
-    log::info!("本机凭据导入完成: uid={}", account.uid);
-    Ok(account)
+    Ok(url.to_string())
 }
 
-fn candidate_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut out = vec![dir.join("User").join("globalStorage").join("storage.json")];
-    for root in ["Local Storage", "Session Storage"] {
-        if let Ok(entries) = std::fs::read_dir(dir.join(root).join("leveldb")) {
-            for e in entries.flatten().take(200) {
-                out.push(e.path());
-            }
-        }
-    }
-    out.into_iter().filter(|p| p.is_file()).collect()
+fn parse_callback_tokens(params: &HashMap<String, String>) -> (String, String, Option<i64>, Option<i64>) {
+    let jwt = params
+        .get("userJwt")
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let token = str_field(&jwt, "Token", "token").unwrap_or_default();
+    let refresh = str_field(&jwt, "RefreshToken", "refreshToken")
+        .or_else(|| params.get("refreshToken").cloned())
+        .unwrap_or_default();
+    let expires = trae_auth::when_secs(jwt.get("TokenExpireAt").or_else(|| jwt.get("tokenExpireAt")));
+    let refresh_exp = trae_auth::when_secs(
+        jwt.get("RefreshExpireAt")
+            .or_else(|| jwt.get("refreshExpireAt")),
+    )
+    .or_else(|| {
+        params
+            .get("refreshExpireAt")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .map(|n| if n >= 100_000_000_000 { n / 1000 } else { n })
+    });
+    (token, refresh, expires, refresh_exp)
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&bytes).to_string())
+fn parse_callback_account(params: &HashMap<String, String>, token: &str) -> (String, Option<String>) {
+    let info = params
+        .get("userInfo")
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let uid = str_field(&info, "UserID", "userId")
+        .or_else(|| params.get("userId").cloned())
+        .or_else(|| jwt::parse_uid(token))
+        .unwrap_or_default();
+    let name = str_field(&info, "ScreenName", "screenName");
+    (uid, name)
 }
 
+/// Trae 内嵌登录：打开授权页并等待本地回调，换取 JWT、refresh token 与设备信息。
 pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Result<Account, String> {
-    use tauri::Manager;
-    if let Some(w) = app.get_webview_window("login") {
+    let started = Instant::now();
+    log::info!("Trae 登录开始: remark={remark}");
+    if let Some(w) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = w.close();
     }
-    let window = tauri::WebviewWindowBuilder::new(app, "login", tauri::WebviewUrl::External(LOGIN_URL.parse().unwrap()))
-        .title("登录 Trae")
-        .inner_size(480.0, 720.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let device = trae_auth::generate_device();
+    let (port, mut rx) = start_callback_server().await?;
+    let trace = uuid::Uuid::new_v4().to_string();
+    let auth_url = build_authorize_url(port, &device, &trace)?;
+    let parsed_url: url::Url = auth_url
+        .parse()
+        .map_err(|e| format!("登录地址解析失败: {e}"))?;
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        LOGIN_WINDOW_LABEL,
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title("登录 Trae")
+    .inner_size(480.0, 720.0)
+    .build()
+    .map_err(|e| e.to_string())?;
     // 豆包 SSO 会通过 window.open 打开 accounts.doubao.com，必须在用户点击前接管新窗口请求
-    if let Err(e) = webview2_probe::install_same_window_handler(app) {
+    if let Err(e) = webview2_probe::install_same_window_handler_in(app, LOGIN_WINDOW_LABEL) {
         log::warn!("注册登录窗口新窗口处理器失败，登录可能无法跳转豆包 SSO: {e}");
     }
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    // 只删 Cookie 时页面仍会显示“已登录”（SPA 不刷新），必须同时清 localStorage 并刷新，
-    // 让用户看到真正的未登录页面，避免误以为登录态还在
-    let _ = webview2_probe::delete_all_cookies(app);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let reset_script = "localStorage.removeItem('Cloud-IDE-Token'); \
-                        localStorage.removeItem('X-Cloudide-Session'); \
-                        location.reload(); 'ok'";
-    match webview2_probe::execute_script(app, reset_script) {
-        Ok(_) => log::info!("登录窗口已重置，等待用户完成登录"),
-        Err(e) => {
-            // execute_script 在页面导航瞬间可能失败，用 eval 兜底重试一次
-            log::warn!("重置登录态失败，改用 eval 兜底: {e}");
-            let _ = window.eval(reset_script);
-            log::info!("登录窗口已重置（eval 兜底），等待用户完成登录");
+    // 只清理 Trae 域名下的 Cookie，避免破坏 WorkBuddy 等其它账号的持久化登录态
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    match webview2_probe::delete_cookies_for_uri_in(app, LOGIN_WINDOW_LABEL, COOKIE_URI) {
+        Ok(_) => log::info!("Trae 登录窗口已清理 trae.cn Cookie"),
+        Err(e) => log::warn!("清理 Trae Cookie 失败: {e}"),
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if let Ok(url_json) = serde_json::to_string(&auth_url) {
+        if let Err(e) = window.eval(&format!("window.location.href = {url_json};")) {
+            log::warn!("重新加载 Trae 授权页失败: {e}");
         }
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    let mut last_state = (false, false);
-    loop {
-        if app.get_webview_window("login").is_none() {
-            return Err("登录已取消".into());
-        }
-        // 页面刷新/导航期间读取可能瞬时失败，这里只记录并继续轮询，不中断登录流程
-        let token = match webview2_probe::execute_script(app, "localStorage.getItem('Cloud-IDE-Token')") {
-            Ok(raw) => serde_json::from_str::<Option<String>>(&raw).ok().flatten(),
-            Err(e) => {
-                log::warn!("读取 token 失败，稍后重试: {e}");
-                None
+    let result = async {
+        let deadline = Instant::now() + CALLBACK_TIMEOUT;
+        let params = loop {
+            if app.get_webview_window(LOGIN_WINDOW_LABEL).is_none() {
+                return Err("登录已取消".to_string());
             }
+            match rx.try_recv() {
+                Ok(Ok(p)) => break p,
+                Ok(Err(e)) => return Err(e),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    return Err("登录回调监听已结束".to_string())
+                }
+            }
+            if Instant::now() > deadline {
+                return Err("登录超时".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        let session = match webview2_probe::read_cookie(app, LOGIN_URL, COOKIE_NAME) {
-            Ok(s) => s,
+        if let Some(err) = params.get("error") {
+            let desc = params
+                .get("error_description")
+                .cloned()
+                .unwrap_or_else(|| err.clone());
+            return Err(desc);
+        }
+        let (mut token, mut refresh, mut expires, mut refresh_exp) = parse_callback_tokens(&params);
+        if token.is_empty() && !refresh.is_empty() {
+            let tokens = trae_auth::exchange_cloudide(&refresh, refresh_exp)
+                .await
+                .map_err(|e| e.message())?;
+            token = tokens.token;
+            refresh = tokens.refresh;
+            expires = tokens.expires_at;
+            refresh_exp = tokens.refresh_expires_at;
+        }
+        if token.is_empty() {
+            return Err("登录回调缺少令牌".into());
+        }
+        if refresh.is_empty() {
+            return Err("登录回调缺少 refresh token".into());
+        }
+        let (uid, name) = parse_callback_account(&params, &token);
+        if uid.is_empty() {
+            return Err("无法从登录结果解析账号 ID".into());
+        }
+        // 授权页下发的 JWT 尚未绑定设备，这里按客户端方式绑定到新生成的设备
+        match trae_auth::exchange_device_bound(
+            Some(&token),
+            &refresh,
+            &device.device_id,
+            &device.machine_id,
+            &device.private_key_pem,
+            refresh_exp,
+        )
+        .await
+        {
+            Ok(tokens) => {
+                token = tokens.token;
+                refresh = tokens.refresh;
+                expires = tokens.expires_at.or(expires);
+                refresh_exp = tokens.refresh_expires_at.or(refresh_exp);
+                log::info!("Trae 登录令牌已绑定设备: uid={uid}");
+            }
             Err(e) => {
-                log::warn!("读取 Cookie 失败，稍后重试: {e}");
-                None
+                log::warn!("Trae 登录设备绑定失败，保留原令牌: uid={uid} err={}", e.message());
             }
+        }
+        let session = webview2_probe::read_cookie_in(app, LOGIN_WINDOW_LABEL, COOKIE_URI, COOKIE_NAME)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let draft = NewAccount {
+            account_type: AccountType::Trae,
+            uid: uid.clone(),
+            remark: remark.clone(),
+            nickname: name.filter(|s| !s.trim().is_empty()),
+            enterprise_id: None,
+            domain: None,
+            device_id: device.device_id.clone(),
+            machine_id: Some(device.machine_id.clone()),
+            enabled: true,
         };
-        let state = (token.is_some(), session.is_some());
-        if state != last_state {
-            log::info!("凭据状态: token={} session={}", state.0, state.1);
-            last_state = state;
-        }
-        if let (Some(token), Some(session)) = (token, session) {
-            if token.len() >= 40 && !session.is_empty() {
-                let uid = jwt::parse_uid(&token).ok_or("无法从 JWT 解析账号 ID")?;
-                let existing_ids: HashSet<String> = db.list_accounts()?.into_iter().map(|a| a.device_id).collect();
-                let account = match db.find_by_uid(&uid)? {
-                    Some(existing) => {
-                        db.update_credentials(&existing.id, &token, Some(&session))?;
-                        existing
-                    }
-                    None => {
-                        let acc = Account {
-                            id: Uuid::new_v4().to_string(),
-                            uid,
-                            remark,
-                            nickname: None,
-                            device_id: device::generate_unique(&existing_ids),
-                            enabled: true,
-                            created_at: Utc::now().timestamp(),
-                            last_login_at: Some(Utc::now().timestamp()),
-                            last_refresh_at: None,
-                            last_status: "ready".into(),
-                            cooldown_until: None,
-                            last_message: None,
-                        };
-                        db.insert_account(&acc, &token, &session)?;
-                        acc
-                    }
-                };
-                log::info!("内嵌登录成功: uid={}", account.uid);
-                // 保留 Cookie：豆包 SSO 登录态是后续静默重登的前提，窗口关闭不影响持久化配置
-                let _ = window.close();
-                let _ = paths::ensure_dirs();
-                return Ok(account);
-            }
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = window.close();
-            return Err("登录超时".into());
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let cred = NewCredentials {
+            access: token,
+            session,
+            refresh: Some(refresh),
+            access_expires_at: expires,
+            refresh_expires_at: refresh_exp,
+            device_key: Some(device.private_key_pem.clone()),
+        };
+        let (account, created) = db
+            .save_login(&draft, &cred)
+            .map_err(|e| format!("保存凭据失败: {e}"))?;
+        log::info!(
+            "Trae 登录成功: remark={} uid={} account_id={} 新增={} 耗时={}ms",
+            account.remark,
+            account.uid,
+            account.id,
+            created,
+            started.elapsed().as_millis()
+        );
+        Ok(account)
     }
+    .await;
+    let _ = window.close();
+    if let Err(e) = &result {
+        log::warn!("Trae 登录失败: remark={remark} 原因={e} 耗时={}ms", started.elapsed().as_millis());
+    }
+    result
 }
 
-/// 静默重登：Session Cookie 过期后，用持久化的 WebView 登录态自动换取新凭据。
+/// 静默重登：Session Cookie 过期且 refresh token 续期失败后，用持久化的 WebView 登录态自动换取新凭据。
 ///
 /// 打开一个不可见窗口访问 trae.cn（不清理 Cookie/localStorage），若豆包 SSO 会话仍有效，
 /// 页面会自动签发新的 Cloud-IDE-Token 与 X-Cloudide-Session；轮询读取并校验 uid
 /// 与目标账号一致后写回数据库。SSO 已失效时超时返回错误，由调用方标记 needs_login 提醒用户。
-pub async fn relogin_silent(app: &AppHandle, db: &Db, account: &Account) -> Result<(), String> {
-    use std::sync::OnceLock;
-    // 多账号同时签到会并发触发重登，串行执行避免窗口互相覆盖同一份 Cookie
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
-
-    if app.get_webview_window("login").is_some() {
+pub async fn relogin_trae_silent(app: &AppHandle, db: &Db, account: &Account) -> Result<(), String> {
+    let _guard = crate::state::silent_lock().lock().await;
+    if app.get_webview_window(LOGIN_WINDOW_LABEL).is_some()
+        || app.get_webview_window("login-wb").is_some()
+    {
         return Err("登录窗口已打开，跳过静默重登".into());
     }
-    let label = "login-silent";
-    if let Some(w) = app.get_webview_window(label) {
+    if let Some(w) = app.get_webview_window(SILENT_WINDOW_LABEL) {
         let _ = w.close();
     }
-    log::info!("开始静默重登: remark={} uid={}", account.remark, account.uid);
+    log::info!("开始 Trae 静默重登: remark={} uid={}", account.remark, account.uid);
+    let home_url: url::Url = COOKIE_URI.parse().map_err(|e| format!("登录地址解析失败: {e}"))?;
     let window = tauri::WebviewWindowBuilder::new(
         app,
-        label,
-        tauri::WebviewUrl::External(LOGIN_URL.parse().unwrap()),
+        SILENT_WINDOW_LABEL,
+        tauri::WebviewUrl::External(home_url),
     )
     .title("正在恢复登录")
     .visible(false)
     .inner_size(480.0, 720.0)
     .build()
     .map_err(|e| e.to_string())?;
-    if let Err(e) = webview2_probe::install_same_window_handler_in(app, label) {
+    if let Err(e) = webview2_probe::install_same_window_handler_in(app, SILENT_WINDOW_LABEL) {
         log::warn!("静默重登窗口注册新窗口处理器失败: {e}");
     }
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = Instant::now() + SILENT_TIMEOUT;
     let outcome = loop {
         // 用户手动打开登录窗口时让路，避免两个窗口争用同一份 Cookie
-        if app.get_webview_window("login").is_some() {
+        if app.get_webview_window(LOGIN_WINDOW_LABEL).is_some()
+            || app.get_webview_window("login-wb").is_some()
+        {
             break Err("用户已打开登录窗口，中止静默重登".to_string());
         }
-        if app.get_webview_window(label).is_none() {
+        if app.get_webview_window(SILENT_WINDOW_LABEL).is_none() {
             break Err("静默重登窗口已被关闭".to_string());
         }
-        let token = webview2_probe::execute_script_in(app, label, "localStorage.getItem('Cloud-IDE-Token')")
+        let token = webview2_probe::execute_script_in(app, SILENT_WINDOW_LABEL, "localStorage.getItem('Cloud-IDE-Token')")
             .ok()
             .and_then(|raw| serde_json::from_str::<Option<String>>(&raw).ok().flatten());
-        let session = webview2_probe::read_cookie_in(app, label, LOGIN_URL, COOKIE_NAME)
+        let session = webview2_probe::read_cookie_in(app, SILENT_WINDOW_LABEL, COOKIE_URI, COOKIE_NAME)
             .ok()
             .flatten();
         if let (Some(token), Some(session)) = (token, session) {
             if token.len() >= 40 && !session.is_empty() {
                 match jwt::parse_uid(&token) {
                     Some(uid) if uid == account.uid => {
-                        db.update_credentials(&account.id, &token, Some(&session))?;
+                        db.update_trae_tokens(
+                            &account.id,
+                            &token,
+                            None,
+                            Some(&session),
+                            jwt::expires_at(&token),
+                            None,
+                            false,
+                        )?;
                         db.update_status(&account.id, "ready", None, None)?;
-                        log::info!("静默重登成功: remark={} uid={}", account.remark, account.uid);
+                        log::info!("Trae 静默重登成功: remark={} uid={}", account.remark, account.uid);
                         break Ok(());
                     }
                     Some(uid) => {
@@ -278,15 +382,15 @@ pub async fn relogin_silent(app: &AppHandle, db: &Db, account: &Account) -> Resu
                 }
             }
         }
-        if std::time::Instant::now() > deadline {
+        if Instant::now() > deadline {
             break Err("静默重登超时，豆包登录态已失效".to_string());
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     };
     let _ = window.close();
     match &outcome {
-        Ok(()) => log::info!("静默重登结束: remark={} 结果=成功", account.remark),
-        Err(e) => log::warn!("静默重登结束: remark={} 结果=失败({})", account.remark, e),
+        Ok(()) => log::info!("Trae 静默重登结束: remark={} 结果=成功", account.remark),
+        Err(e) => log::warn!("Trae 静默重登结束: remark={} 结果=失败({})", account.remark, e),
     }
     outcome
 }
@@ -296,16 +400,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_local_storage_text() {
-        // 计划夹具中的签名段只有 3 个字符（.sig），而生产正则要求第三段至少 6 个字符，
-        // 这里把签名段改为 .signature，避免测试夹具与生产逻辑互相矛盾。
-        let jwt = "eyJhbGciOiJub25lIn0.eyJkYXRhIjp7ImlkIjoiMTIzNDU2Nzg5MDEyMzQ1NiJ9fQ.signature";
-        let text = format!(
-            r#"{{"iCubeAuthInfo://icube-dc:1234567890123456":"x","Cloud-IDE-Token":"{jwt}","X-Cloudide-Session":"abcdefghijklmnop"}}"#
-        );
-        let parsed = parse_storage_text(&text);
-        assert_eq!(parsed.device_id.as_deref(), Some("1234567890123456"));
-        assert_eq!(parsed.token.as_deref(), Some(jwt));
-        assert_eq!(parsed.session.as_deref(), Some("abcdefghijklmnop"));
+    fn parses_callback_tokens_and_account() {
+        let jwt_json = serde_json::json!({
+            "Token": "jwt-1",
+            "RefreshToken": "refresh-1",
+            "TokenExpireAt": 1_800_000_000i64,
+            "RefreshExpireAt": 1_900_000_000i64
+        })
+        .to_string();
+        let info_json = serde_json::json!({
+            "UserID": "1234567890123456",
+            "ScreenName": "小主"
+        })
+        .to_string();
+        let mut params = HashMap::new();
+        params.insert("userJwt".into(), jwt_json);
+        params.insert("userInfo".into(), info_json);
+        let (token, refresh, exp, rexp) = parse_callback_tokens(&params);
+        assert_eq!(token, "jwt-1");
+        assert_eq!(refresh, "refresh-1");
+        assert_eq!(exp, Some(1_800_000_000));
+        assert_eq!(rexp, Some(1_900_000_000));
+        let (uid, name) = parse_callback_account(&params, &token);
+        assert_eq!(uid, "1234567890123456");
+        assert_eq!(name.as_deref(), Some("小主"));
     }
 }

@@ -71,6 +71,6 @@ async function saveSchedule() {
       <span v-if="scheduleError" class="error">{{ scheduleError }}</span>
     </div>
     <hr />
-    <p>版本 0.1.0 · 仅支持 Trae CN · 数据保存在 exe 同目录</p>
+    <p>版本 0.1.0 · 支持 Trae CN 与 WorkBuddy · 数据保存在 exe 同目录</p>
   </section>
 </template>

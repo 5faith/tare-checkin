@@ -1,22 +1,34 @@
 use crate::error_map::{map, ErrorAction};
-use crate::model::CheckinResult;
+use crate::model::{Account, AccountType, CheckinResult};
 use crate::state::AppState;
+use crate::workbuddy_api::{WbCtx, WbError, WorkBuddyApi};
 use chrono::{Local, Utc};
 use tokio::time::{sleep, Duration};
 
 pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_SCHEDULED: &str = "scheduled";
 
+const WB_RETRY_WAITS_MS: [u64; 2] = [2000, 4000];
+const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
+const DAY_SECS: i64 = 24 * 3600;
+const BLOCKED_PATTERN: &str = "blocked for security";
+
 pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool, source: &str) -> CheckinResult {
     let _guard = state.checkin_lock.lock().await;
     let account = match state.db.list_accounts() {
         Ok(list) => match list.into_iter().find(|a| a.id == account_id) {
             Some(a) => a,
-            None => return fail(account_id, "账号不存在", None, None),
+            None => return fail(account_id, "", "账号不存在", None, None),
         },
-        Err(e) => return fail(account_id, "读取账号失败", None, Some(e)),
+        Err(e) => return fail(account_id, "", "读取账号失败", None, Some(e)),
     };
-    log::info!("开始签到: remark={} id={}", account.remark, account.id);
+    log::info!(
+        "开始签到: remark={} id={} type={} source={}",
+        account.remark,
+        account.id,
+        account.account_type.as_str(),
+        source
+    );
     if !account.enabled {
         return skip(&account, "已停用");
     }
@@ -37,43 +49,22 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             }
         }
     }
-    let Some((mut jwt, session)) = state.db.get_credentials(&account.id).ok().flatten() else {
-        return fail(&account.id, "缺少凭据，请重新登录", None, None);
-    };
-    if force_refresh || crate::jwt::needs_refresh(&jwt, now) {
-        match state.api.get_user_token(&session).await {
-            Ok(new_jwt) => {
-                jwt = new_jwt.clone();
-                let _ = state.db.update_credentials(&account.id, &new_jwt, None);
-            }
-            Err(e) => {
-                log::warn!("JWT 刷新失败: remark={} err={}", account.remark, e.message);
-                // Session 已过期，JWT 无法再续：尝试用持久化 WebView 登录态静默重登一次
-                match crate::login::relogin_silent(&state.app, &state.db, &account).await {
-                    Ok(()) => {
-                        match state.db.get_credentials(&account.id).ok().flatten() {
-                            Some((new_jwt, _)) => {
-                                log::info!("静默重登成功，继续签到: remark={}", account.remark);
-                                jwt = new_jwt;
-                            }
-                            None => {
-                                let msg = "静默重登后未读取到凭据".to_string();
-                                let _ = state.db.update_status(&account.id, "needs_login", None, Some(&msg));
-                                notify_needs_login(&state.app, &account.remark);
-                                return fail(&account.id, "登录已失效，请重新登录", None, Some(msg));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = state.db.update_status(&account.id, "needs_login", None, Some(&err));
-                        notify_needs_login(&state.app, &account.remark);
-                        return fail(&account.id, "登录已失效，请重新登录", None, Some(err));
-                    }
-                }
-            }
-        }
+    match account.account_type {
+        AccountType::Trae => checkin_trae_one(state, &account, force_refresh, source).await,
+        AccountType::Workbuddy => checkin_workbuddy_one(state, &account, source).await,
     }
+}
 
+async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bool, source: &str) -> CheckinResult {
+    let jwt = match crate::trae_auth::refresh_if_needed(state, account, force_refresh).await {
+        Ok(jwt) => jwt,
+        Err(e) => {
+            let msg = e.message();
+            log::warn!("Trae 续期失败: remark={} id={} err={}", account.remark, account.id, msg);
+            mark_needs_login(state, &account.id, &account.remark, &msg);
+            return fail(&account.id, &account.remark, "登录已失效，请重新登录", None, Some(msg));
+        }
+    };
     // 签到接口只认 15 位设备号，直接用账号的 16 位设备号会被风控拒绝（9074）
     let checkin_device = crate::device::for_checkin(&account.device_id, &account.uid);
     match state.api.status(&jwt, &checkin_device).await {
@@ -82,8 +73,8 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             let _ = state.db.update_status(&account.id, "ready", None, None);
             log::info!("签到结果: remark={} status=already credits={}", account.remark, status.credits);
             return CheckinResult {
-                account_id: account.id,
-                remark: account.remark,
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
                 status: "already".into(),
                 credits: status.credits,
                 error_code: None,
@@ -91,7 +82,7 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             };
         }
         Ok(_) => {}
-        Err(e) => return handle_error(state, &account.id, &account.remark, e, source).await,
+        Err(e) => return handle_trae_error(state, &account.id, &account.remark, e, source).await,
     }
 
     match state.api.claim(&jwt, &checkin_device).await {
@@ -133,19 +124,19 @@ pub async fn checkin_one(state: &AppState, account_id: &str, force_refresh: bool
             }
             log::info!("签到结果: remark={} status={} credits={}", account.remark, status_text, credits);
             CheckinResult {
-                account_id: account.id,
-                remark: account.remark,
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
                 status: status_text.into(),
                 credits,
                 error_code,
                 message: status.message,
             }
         }
-        Err(e) => handle_error(state, &account.id, &account.remark, e, source).await,
+        Err(e) => handle_trae_error(state, &account.id, &account.remark, e, source).await,
     }
 }
 
-async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate::trae_api::ApiError, source: &str) -> CheckinResult {
+async fn handle_trae_error(state: &AppState, account_id: &str, remark: &str, e: crate::trae_api::ApiError, source: &str) -> CheckinResult {
     let action = map(e.code, e.http_status.unwrap_or(0), &e.message);
     let code = e.code.map(|c| c.to_string());
     log::warn!("签到失败: remark={} code={:?} http={:?}", remark, code, e.http_status);
@@ -158,7 +149,7 @@ async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate
             CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(format!("冷却中：{}", e.message)) }
         }
         ErrorAction::ReLogin => {
-            let _ = state.db.update_status(account_id, "needs_login", None, Some(&e.message));
+            mark_needs_login(state, account_id, remark, &e.message);
             CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some("登录已失效，请重新登录".into()) }
         }
         ErrorAction::DeviceMismatch => {
@@ -172,6 +163,341 @@ async fn handle_error(state: &AppState, account_id: &str, remark: &str, e: crate
             CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(format!("网络错误：{}", e.message)) }
         }
         ErrorAction::Fatal => CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(e.message) },
+    }
+}
+
+enum WbOutcome {
+    Inactive,
+    Already(f64),
+    Claimed { credits: f64, message: Option<String> },
+    Ineligible(String),
+    Blocked(String),
+    Failed { code: Option<String>, message: String },
+}
+
+fn is_blocked(message: &str) -> bool {
+    message.to_ascii_lowercase().contains(BLOCKED_PATTERN)
+}
+
+fn finite_credit(value: Option<f64>) -> f64 {
+    value.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn is_transient(e: &WbError) -> bool {
+    if is_blocked(&e.message) {
+        return false;
+    }
+    e.http_status.map(|s| s >= 500).unwrap_or(true) || e.code == Some(10000)
+}
+
+/// 次日北京时间 00:00 的时间戳，用于安全拦截后的冷却截止。
+pub fn next_beijing_midnight(now: i64) -> i64 {
+    ((now + BEIJING_OFFSET_SECS).div_euclid(DAY_SECS) + 1) * DAY_SECS - BEIJING_OFFSET_SECS
+}
+
+async fn wb_checkin_flow(api: &WorkBuddyApi, ctx: &WbCtx) -> Result<WbOutcome, WbError> {
+    let mut attempt = 0usize;
+    let status = loop {
+        match api.checkin_status(ctx).await {
+            Ok(s) => break s,
+            Err(e) => {
+                if e.code == Some(1001) {
+                    return Ok(WbOutcome::Already(0.0));
+                }
+                if e.http_status == Some(401) {
+                    return Err(e);
+                }
+                if is_blocked(&e.message) {
+                    return Ok(WbOutcome::Blocked(e.message));
+                }
+                if is_transient(&e) && attempt < WB_RETRY_WAITS_MS.len() {
+                    sleep(Duration::from_millis(WB_RETRY_WAITS_MS[attempt])).await;
+                    attempt += 1;
+                    continue;
+                }
+                if e.http_status.is_some() {
+                    return Ok(WbOutcome::Failed {
+                        code: e.code.map(|c| c.to_string()),
+                        message: e.message,
+                    });
+                }
+                return Err(e);
+            }
+        }
+    };
+    if !status.active {
+        return Ok(WbOutcome::Inactive);
+    }
+    if status.today_checked_in {
+        let credit = finite_credit(status.today_credit.or(status.daily_credit));
+        return Ok(WbOutcome::Already(credit));
+    }
+    let mut attempt = 0usize;
+    loop {
+        match api.daily_checkin(ctx).await {
+            Ok(claim) => {
+                return Ok(WbOutcome::Claimed {
+                    credits: finite_credit(claim.credit),
+                    message: claim.message,
+                });
+            }
+            Err(e) => {
+                if e.code == Some(1001) {
+                    return Ok(WbOutcome::Already(0.0));
+                }
+                if e.code == Some(1002) {
+                    return Ok(WbOutcome::Ineligible(e.message));
+                }
+                if e.code == Some(1003) {
+                    return Ok(WbOutcome::Inactive);
+                }
+                if e.http_status == Some(401) {
+                    return Err(e);
+                }
+                if is_blocked(&e.message) {
+                    return Ok(WbOutcome::Blocked(e.message));
+                }
+                if is_transient(&e) && attempt < WB_RETRY_WAITS_MS.len() {
+                    sleep(Duration::from_millis(WB_RETRY_WAITS_MS[attempt])).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(WbOutcome::Failed {
+                    code: e.code.map(|c| c.to_string()),
+                    message: e.message,
+                });
+            }
+        }
+    }
+}
+
+fn wb_finish(
+    state: &AppState,
+    account: &Account,
+    date: &str,
+    source: &str,
+    result: CheckinResult,
+    account_status: &str,
+    cooldown: Option<i64>,
+    status_message: Option<&str>,
+) -> CheckinResult {
+    let _ = state.db.upsert_record(
+        &account.id,
+        date,
+        &result.status,
+        result.credits,
+        result.error_code.as_deref(),
+        result.message.as_deref(),
+        source,
+    );
+    let _ = state
+        .db
+        .update_status(&account.id, account_status, cooldown, status_message);
+    log::info!(
+        "WorkBuddy 签到结果: remark={} status={} credits={} code={:?} message={}",
+        account.remark,
+        result.status,
+        result.credits,
+        result.error_code,
+        result.message.as_deref().unwrap_or("")
+    );
+    result
+}
+
+async fn checkin_workbuddy_one(state: &AppState, account: &Account, source: &str) -> CheckinResult {
+    let api = state.wb_api.clone();
+    let outcome = crate::workbuddy_auth::with_fresh_auth(state, account, move |ctx| {
+        let api = api.clone();
+        async move { wb_checkin_flow(&api, &ctx).await }
+    })
+    .await;
+    let date = today();
+    match outcome {
+        Ok(WbOutcome::Inactive) => {
+            let msg = "签到活动未开启".to_string();
+            wb_finish(
+                state,
+                account,
+                &date,
+                source,
+                CheckinResult {
+                    account_id: account.id.clone(),
+                    remark: account.remark.clone(),
+                    status: "failed".into(),
+                    credits: 0.0,
+                    error_code: Some("inactive".into()),
+                    message: Some(msg.clone()),
+                },
+                "error",
+                None,
+                Some(&msg),
+            )
+        }
+        Ok(WbOutcome::Already(credits)) => wb_finish(
+            state,
+            account,
+            &date,
+            source,
+            CheckinResult {
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
+                status: "already".into(),
+                credits,
+                error_code: None,
+                message: Some("今日已签到".into()),
+            },
+            "ready",
+            None,
+            None,
+        ),
+        Ok(WbOutcome::Claimed { credits, message }) => wb_finish(
+            state,
+            account,
+            &date,
+            source,
+            CheckinResult {
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
+                status: "success".into(),
+                credits,
+                error_code: None,
+                message,
+            },
+            "ready",
+            None,
+            None,
+        ),
+        Ok(WbOutcome::Ineligible(msg)) => wb_finish(
+            state,
+            account,
+            &date,
+            source,
+            CheckinResult {
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
+                status: "failed".into(),
+                credits: 0.0,
+                error_code: Some("ineligible".into()),
+                message: Some(msg.clone()),
+            },
+            "error",
+            None,
+            Some(&msg),
+        ),
+        Ok(WbOutcome::Blocked(msg)) => {
+            let until = next_beijing_midnight(Utc::now().timestamp());
+            log::warn!(
+                "WorkBuddy 安全拦截，冷却至次日 00:00: remark={} until={}",
+                account.remark,
+                until
+            );
+            wb_finish(
+                state,
+                account,
+                &date,
+                source,
+                CheckinResult {
+                    account_id: account.id.clone(),
+                    remark: account.remark.clone(),
+                    status: "failed".into(),
+                    credits: 0.0,
+                    error_code: Some("blocked".into()),
+                    message: Some(msg.clone()),
+                },
+                "cooldown",
+                Some(until),
+                Some(&msg),
+            )
+        }
+        Ok(WbOutcome::Failed { code, message }) => wb_finish(
+            state,
+            account,
+            &date,
+            source,
+            CheckinResult {
+                account_id: account.id.clone(),
+                remark: account.remark.clone(),
+                status: "failed".into(),
+                credits: 0.0,
+                error_code: code,
+                message: Some(message.clone()),
+            },
+            "error",
+            None,
+            Some(&message),
+        ),
+        Err(e) => {
+            if e.http_status == Some(401) {
+                let api_probe = state.wb_api.clone();
+                let probe = crate::workbuddy_auth::with_fresh_auth(state, account, move |ctx| {
+                    let api = api_probe.clone();
+                    async move { api.resource_summary(&ctx).await }
+                })
+                .await;
+                if probe.is_ok() {
+                    let msg = "需在 WorkBuddy 官方客户端签到".to_string();
+                    return wb_finish(
+                        state,
+                        account,
+                        &date,
+                        source,
+                        CheckinResult {
+                            account_id: account.id.clone(),
+                            remark: account.remark.clone(),
+                            status: "failed".into(),
+                            credits: 0.0,
+                            error_code: Some("ineligible".into()),
+                            message: Some(msg.clone()),
+                        },
+                        "error",
+                        None,
+                        Some(&msg),
+                    );
+                }
+                let msg = "登录已失效，请重新登录".to_string();
+                mark_needs_login(state, &account.id, &account.remark, &msg);
+                return wb_finish(
+                    state,
+                    account,
+                    &date,
+                    source,
+                    CheckinResult {
+                        account_id: account.id.clone(),
+                        remark: account.remark.clone(),
+                        status: "failed".into(),
+                        credits: 0.0,
+                        error_code: Some("401".into()),
+                        message: Some(msg.clone()),
+                    },
+                    "needs_login",
+                    None,
+                    Some(&msg),
+                );
+            }
+            let code = e.code.map(|c| c.to_string());
+            let msg = e.message.clone();
+            if e.invalid_token {
+                mark_needs_login(state, &account.id, &account.remark, &msg);
+            }
+            let status = if e.invalid_token { "needs_login" } else { "error" };
+            wb_finish(
+                state,
+                account,
+                &date,
+                source,
+                CheckinResult {
+                    account_id: account.id.clone(),
+                    remark: account.remark.clone(),
+                    status: "failed".into(),
+                    credits: 0.0,
+                    error_code: code,
+                    message: Some(msg.clone()),
+                },
+                status,
+                None,
+                Some(&msg),
+            )
+        }
     }
 }
 
@@ -189,15 +515,17 @@ pub async fn checkin_all(state: &AppState, source: &str) -> Vec<CheckinResult> {
     results
 }
 
-/// 定时签到：仅处理当天尚未成功（success/already）的启用账号。
+/// 定时签到：仅处理当天尚未成功（success/already）且不在冷却期的启用账号。
 pub async fn checkin_scheduled(state: &AppState) -> Vec<CheckinResult> {
     let date = today();
+    let now = Utc::now().timestamp();
     let accounts: Vec<_> = state
         .db
         .list_accounts()
         .unwrap_or_default()
         .into_iter()
         .filter(|a| a.enabled)
+        .filter(|a| !a.cooldown_until.map(|u| u > now).unwrap_or(false))
         .filter(|a| {
             // 已成功或已签到的账号不再请求接口
             match state.db.today_record(&a.id, &date) {
@@ -240,7 +568,7 @@ pub fn notify_summary(app: &tauri::AppHandle, results: &[CheckinResult]) {
     if let Err(e) = app
         .notification()
         .builder()
-        .title("Trae 签到完成")
+        .title("签到完成")
         .body(body)
         .show()
     {
@@ -254,7 +582,7 @@ pub fn notify_needs_login(app: &tauri::AppHandle, remark: &str) {
     if let Err(e) = app
         .notification()
         .builder()
-        .title("需要重新登录 Trae")
+        .title("需要重新登录")
         .body(format!("账号「{remark}」登录已失效，请打开应用重新登录"))
         .show()
     {
@@ -262,12 +590,29 @@ pub fn notify_needs_login(app: &tauri::AppHandle, remark: &str) {
     }
 }
 
+/// 标记账号需重新登录；仅在状态从非 needs_login 变为 needs_login 时发送一次通知。
+pub fn mark_needs_login(state: &AppState, account_id: &str, remark: &str, message: &str) {
+    let already = state
+        .db
+        .list_accounts()
+        .ok()
+        .map(|list| {
+            list.into_iter()
+                .any(|a| a.id == account_id && a.last_status == "needs_login")
+        })
+        .unwrap_or(false);
+    let _ = state.db.update_status(account_id, "needs_login", None, Some(message));
+    if !already {
+        notify_needs_login(&state.app, remark);
+    }
+}
+
 fn today() -> String { Local::now().format("%Y-%m-%d").to_string() }
 
-fn fail(account_id: &str, message: &str, code: Option<String>, detail: Option<String>) -> CheckinResult {
+fn fail(account_id: &str, remark: &str, message: &str, code: Option<String>, detail: Option<String>) -> CheckinResult {
     CheckinResult {
         account_id: account_id.into(),
-        remark: String::new(),
+        remark: remark.into(),
         status: "failed".into(),
         credits: 0.0,
         error_code: code,
@@ -283,5 +628,30 @@ fn skip(account: &crate::model::Account, message: &str) -> CheckinResult {
         credits: 0.0,
         error_code: None,
         message: Some(message.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_beijing_midnight_is_next_day_utc8() {
+        // 2026-12-30 10:00:00 +08:00 = 2026-12-30 02:00:00 UTC
+        let now = 1_798_596_000;
+        let until = next_beijing_midnight(now);
+        // 2026-12-31 00:00:00 +08:00 = 2026-12-30 16:00:00 UTC
+        assert_eq!(until, 1_798_646_400);
+        assert!(until > now);
+        // 已过北京时间 23:59 仍指向次日 00:00
+        let late = until - 60;
+        assert_eq!(next_beijing_midnight(late), until);
+    }
+
+    #[test]
+    fn detects_security_block_case_insensitive() {
+        assert!(is_blocked("This check-in was blocked for security reasons."));
+        assert!(is_blocked("BLOCKED FOR SECURITY"));
+        assert!(!is_blocked("network timeout"));
     }
 }

@@ -12,6 +12,11 @@ pub fn parse_uid(jwt: &str) -> Option<String> {
     value.get("data")?.get("id")?.as_str().map(str::to_string)
 }
 
+/// 令牌签发时间（`iat`），用于判断长寿命令牌是否已签发超过 1 天。
+pub fn issued_at(jwt: &str) -> Option<i64> {
+    payload(jwt)?.get("iat")?.as_i64()
+}
+
 pub fn expires_at(jwt: &str) -> Option<i64> {
     let value = payload(jwt)?;
     value

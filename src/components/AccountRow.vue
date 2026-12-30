@@ -5,6 +5,8 @@ import { useAccountsStore } from "../stores/accounts";
 import { api } from "../api";
 import CreditsHistoryModal from "./CreditsHistoryModal.vue";
 import UsageDashboardModal from "./UsageDashboardModal.vue";
+import traeLogo from "../assets/brands/trae.png";
+import workbuddyLogo from "../assets/brands/workbuddy.png";
 
 const props = defineProps<{ account: AccountView }>();
 const store = useAccountsStore();
@@ -24,9 +26,12 @@ const saving = ref(false);
 
 // 列表刷新后 props 会更新，但首次拉取的昵称保存在本地 ref，优先用 props 里的持久化值
 const displayNickname = computed(() => props.account.nickname ?? nickname.value);
+const brandLogo = computed(() => (props.account.account_type === "workbuddy" ? workbuddyLogo : traeLogo));
+const typeLabel = computed(() => (props.account.account_type === "workbuddy" ? "WorkBuddy" : "Trae"));
 
 const statusText = () => {
   if (props.account.last_status === "needs_login") return "需重新登录";
+  if (props.account.last_status === "cooldown") return "冷却中";
   if (props.account.today_status === "success") return `已签 +${props.account.today_credits ?? 0}`;
   if (props.account.today_status === "already") return "今日已签";
   if (props.account.today_status === "failed") return "签到失败";
@@ -122,8 +127,8 @@ async function relogin() {
   reloginBusy.value = true;
   message.value = "";
   try {
-    console.info("[account] 打开重新登录窗口", props.account.id);
-    await store.addByLogin(props.account.remark);
+    console.info("[account] 打开重新登录窗口", props.account.id, props.account.account_type);
+    await store.addByLogin(props.account.remark, props.account.account_type, props.account.id);
     message.value = "登录已更新";
   } catch (e) {
     message.value = String(e);
@@ -144,7 +149,11 @@ async function removeAccount() {
 </script>
 
 <template>
-  <li class="account-row">
+  <li
+    class="account-row"
+    :class="`account-type-${account.account_type}`"
+    :style="{ '--brand-logo': `url(${brandLogo})` }"
+  >
     <div class="info" title="点击查看历史积分明细" @click="showHistory = true">
       <div class="name-line">
         <template v-if="editing">
@@ -171,6 +180,7 @@ async function removeAccount() {
         </template>
         <template v-else>
           <strong>{{ account.remark }}</strong>
+          <span class="type-badge">{{ typeLabel }}</span>
           <button class="icon-btn plain" title="修改别称" aria-label="修改别称" @click.stop="startEdit">
             <svg viewBox="0 0 24 24">
               <path d="M12 20h9" />

@@ -1,3 +1,5 @@
+export type AccountType = "trae" | "workbuddy";
+
 export interface AccountView {
   id: string;
   remark: string;
@@ -6,6 +8,7 @@ export interface AccountView {
   last_status: string;
   today_status: string | null;
   today_credits: number | null;
+  account_type: AccountType;
 }
 
 export interface CheckinResult {
@@ -47,6 +50,13 @@ export interface ModelUsage {
   projects: number;
 }
 
+export interface QuotaOverview {
+  plan: string | null;
+  used: number;
+  total: number;
+  remaining: number;
+}
+
 export interface UsageSummary {
   range: UsageRange;
   total_credits: number;
@@ -55,6 +65,11 @@ export interface UsageSummary {
   avg_daily_credits: number | null;
   buckets: UsageBucket[];
   models: ModelUsage[];
+  /** 是否提供按日/按模型明细；WorkBuddy 无明细接口时为 false */
+  detail_available: boolean;
+  notice: string | null;
+  quota: QuotaOverview | null;
+  quota_packages: CreditPack[];
 }
 
 export interface CreditPack {

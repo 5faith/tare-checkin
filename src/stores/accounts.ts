@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import { api } from "../api";
-import type { AccountView, CheckinResult } from "../types";
+import type { AccountType, AccountView, CheckinResult } from "../types";
 
 export const useAccountsStore = defineStore("accounts", () => {
   const accounts = ref<AccountView[]>([]);
@@ -30,14 +30,8 @@ export const useAccountsStore = defineStore("accounts", () => {
     return result;
   }
 
-  async function addByLogin(remark: string) {
-    const account = await api.loginAccount(remark);
-    await load();
-    return account;
-  }
-
-  async function addByImport(remark: string) {
-    const account = await api.importLocalAccount(remark);
+  async function addByLogin(remark: string, accountType: AccountType = "trae", reloginId?: string) {
+    const account = await api.loginAccount(remark, accountType, reloginId);
     await load();
     return account;
   }
@@ -61,5 +55,5 @@ export const useAccountsStore = defineStore("accounts", () => {
     return api.renewDeviceId(id);
   }
 
-  return { accounts, lastResults, loading, load, checkinAll, checkinOne, addByLogin, addByImport, toggle, rename, remove, renewDevice };
+  return { accounts, lastResults, loading, load, checkinAll, checkinOne, addByLogin, toggle, rename, remove, renewDevice };
 });

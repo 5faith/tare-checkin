@@ -1,7 +1,42 @@
-use crate::model::{AccountView, CheckinResult, RecordView};
+use crate::model::{
+    Account, AccountType, AccountView, CheckinResult, RecordView, ACCOUNT_TYPE_TRAE,
+    ACCOUNT_TYPE_WORKBUDDY,
+};
 use crate::state::AppState;
+use std::collections::HashSet;
 use tauri::State;
 use tauri_plugin_autostart::ManagerExt;
+
+fn find_account(state: &State<'_, AppState>, id: &str) -> Result<Account, String> {
+    state
+        .db
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| "账号不存在".into())
+}
+
+/// 获取 Trae 访问令牌；必要时按设备绑定/cloudide/session/静默重登顺序续期。
+async fn ensure_trae_jwt(state: &State<'_, AppState>, account: &Account) -> Result<String, String> {
+    match crate::trae_auth::refresh_if_needed(state, account, false).await {
+        Ok(jwt) => Ok(jwt),
+        Err(e) => {
+            let msg = e.message();
+            log::warn!(
+                "Trae 令牌续期失败: remark={} id={} err={}",
+                account.remark,
+                account.id,
+                msg
+            );
+            if matches!(e, crate::trae_auth::TraeAuthError::ReLogin(_)) {
+                crate::checkin::mark_needs_login(state, &account.id, &account.remark, &msg);
+                Err("登录已失效，请重新登录".into())
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
 
 #[tauri::command]
 pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, String> {
@@ -20,6 +55,7 @@ pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, Str
                 last_status: a.last_status,
                 today_status: record.as_ref().map(|r| r.status.clone()),
                 today_credits: record.map(|r| r.credits),
+                account_type: a.account_type,
             })
         })
         .collect()
@@ -30,25 +66,42 @@ pub async fn login_account(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     remark: String,
+    account_type: String,
+    relogin_id: Option<String>,
 ) -> Result<AccountView, String> {
+    let ty = match account_type.trim().to_ascii_lowercase().as_str() {
+        ACCOUNT_TYPE_TRAE | "" => AccountType::Trae,
+        ACCOUNT_TYPE_WORKBUDDY => AccountType::Workbuddy,
+        other => return Err(format!("不支持的账号类型: {other}")),
+    };
     let max = max_accounts(&state);
-    if state.db.list_accounts()?.len() as i64 >= max {
+    let before: HashSet<String> = state.db.list_accounts()?.into_iter().map(|a| a.id).collect();
+    if relogin_id.is_none() && before.len() as i64 >= max {
         log::warn!("登录被拒绝: 已达账号上限 {}", max);
         return Err(format!("已达账号上限 {max}，请先在设置中调整"));
     }
-    log::info!("开始内嵌登录: remark={}", remark);
-    let account = crate::login::login_with_webview(&app, &state.db, remark).await?;
-    Ok(to_view(&state, &account))
-}
-
-#[tauri::command]
-pub async fn import_local_account(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    remark: String,
-) -> Result<AccountView, String> {
-    log::info!("开始导入本机账号: remark={}", remark);
-    let account = crate::login::import_local(&app, &state.db, remark).await?;
+    log::info!(
+        "开始内嵌登录: remark={} type={} relogin_id={:?}",
+        remark,
+        ty.as_str(),
+        relogin_id
+    );
+    let account = match ty {
+        AccountType::Trae => crate::login::login_with_webview(&app, &state.db, remark.clone()).await?,
+        AccountType::Workbuddy => {
+            crate::workbuddy_auth::login_embedded(&app, &state.db, remark.clone()).await?
+        }
+    };
+    // 重新登录时若登录态解析成了另一个新账号，且总数超过上限，则回滚新账号并提示
+    if let Some(target_id) = relogin_id {
+        if account.id != target_id && !before.contains(&account.id) {
+            let total = state.db.list_accounts()?.len() as i64;
+            if total > max {
+                let _ = state.db.delete_account(&account.id);
+                return Err(format!("已达账号上限 {max}，无法添加新账号"));
+            }
+        }
+    }
     Ok(to_view(&state, &account))
 }
 
@@ -110,8 +163,7 @@ async fn fetch_primaries(
     Ok((items, count))
 }
 
-/// 查询单账号用量看板。走官方网页同源的用量接口：
-/// 区间总量用 window，项目数/模型用 primary，当日小时分布用 detail。
+/// 查询单账号用量看板：Trae 走官方网页同源用量接口；WorkBuddy 返回额度概览与套餐分布。
 /// `end_date` 为锚点日期（YYYY-MM-DD），空或 None 表示今天。
 #[tauri::command]
 pub async fn get_usage(
@@ -138,28 +190,11 @@ pub async fn get_usage(
     // 选历史日期时按整天展示小时分布
     let now_hour = if end_date == today { now.hour() } else { 23 };
 
-    let account = state
-        .db
-        .list_accounts()?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or("账号不存在")?;
-    let (mut jwt, session) = state
-        .db
-        .get_credentials(&id)?
-        .ok_or("缺少凭据，请重新登录")?;
-    if crate::jwt::needs_refresh(&jwt, chrono::Utc::now().timestamp()) {
-        match state.api.get_user_token(&session).await {
-            Ok(new_jwt) => {
-                jwt = new_jwt.clone();
-                let _ = state.db.update_credentials(&id, &new_jwt, None);
-            }
-            Err(e) => {
-                let _ = state.db.update_status(&id, "needs_login", None, Some(&e.message));
-                return Err("登录已失效，请重新登录".into());
-            }
-        }
+    let account = find_account(&state, &id)?;
+    if account.account_type == AccountType::Workbuddy {
+        return crate::workbuddy_usage::usage_summary(&state, &account, &range).await;
     }
+    let jwt = ensure_trae_jwt(&state, &account).await?;
 
     let device_id = account.device_id.as_str();
     let summary = if range == "today" {
@@ -237,28 +272,11 @@ pub async fn get_usage(
 #[tauri::command]
 pub async fn get_balance(state: State<'_, AppState>, id: String) -> Result<f64, String> {
     log::info!("查询剩余积分: id={}", id);
-    let account = state
-        .db
-        .list_accounts()?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or("账号不存在")?;
-    let (mut jwt, session) = state
-        .db
-        .get_credentials(&id)?
-        .ok_or("缺少凭据，请重新登录")?;
-    if crate::jwt::needs_refresh(&jwt, chrono::Utc::now().timestamp()) {
-        match state.api.get_user_token(&session).await {
-            Ok(new_jwt) => {
-                jwt = new_jwt.clone();
-                let _ = state.db.update_credentials(&id, &new_jwt, None);
-            }
-            Err(e) => {
-                let _ = state.db.update_status(&id, "needs_login", None, Some(&e.message));
-                return Err("登录已失效，请重新登录".into());
-            }
-        }
+    let account = find_account(&state, &id)?;
+    if account.account_type == AccountType::Workbuddy {
+        return crate::workbuddy_usage::balance(&state, &account).await;
     }
+    let jwt = ensure_trae_jwt(&state, &account).await?;
     state
         .api
         .balance(&jwt, &account.device_id)
@@ -272,28 +290,11 @@ pub async fn get_credits_history(
     id: String,
 ) -> Result<Vec<crate::trae_api::CreditPack>, String> {
     log::info!("查询积分明细: id={}", id);
-    let account = state
-        .db
-        .list_accounts()?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or("账号不存在")?;
-    let (mut jwt, session) = state
-        .db
-        .get_credentials(&id)?
-        .ok_or("缺少凭据，请重新登录")?;
-    if crate::jwt::needs_refresh(&jwt, chrono::Utc::now().timestamp()) {
-        match state.api.get_user_token(&session).await {
-            Ok(new_jwt) => {
-                jwt = new_jwt.clone();
-                let _ = state.db.update_credentials(&id, &new_jwt, None);
-            }
-            Err(e) => {
-                let _ = state.db.update_status(&id, "needs_login", None, Some(&e.message));
-                return Err("登录已失效，请重新登录".into());
-            }
-        }
+    let account = find_account(&state, &id)?;
+    if account.account_type == AccountType::Workbuddy {
+        return crate::workbuddy_usage::credits_history(&state, &account).await;
     }
+    let jwt = ensure_trae_jwt(&state, &account).await?;
     let packs = state
         .api
         .credits_history(&jwt, &account.device_id)
@@ -323,26 +324,16 @@ pub fn update_remark(state: State<'_, AppState>, id: String, remark: String) -> 
     state.db.update_remark(&id, &remark)
 }
 
-/// 拉取并缓存 Trae 账号昵称。昵称只用于展示，失败不影响签到与积分查询。
+/// 拉取并缓存 Trae 账号昵称；WorkBuddy 展示名已在登录时保存，直接返回缓存。
 #[tauri::command]
 pub async fn refresh_nickname(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
     log::info!("刷新账号昵称: id={}", id);
-    let (mut jwt, session) = state
-        .db
-        .get_credentials(&id)?
-        .ok_or("缺少凭据，请重新登录")?;
-    if crate::jwt::needs_refresh(&jwt, chrono::Utc::now().timestamp()) {
-        match state.api.get_user_token(&session).await {
-            Ok(new_jwt) => {
-                jwt = new_jwt.clone();
-                let _ = state.db.update_credentials(&id, &new_jwt, None);
-            }
-            Err(e) => {
-                let _ = state.db.update_status(&id, "needs_login", None, Some(&e.message));
-                return Err("登录已失效，请重新登录".into());
-            }
-        }
+    let account = find_account(&state, &id)?;
+    if account.account_type == AccountType::Workbuddy {
+        log::info!("WorkBuddy 账号使用登录时保存的展示名: id={}", id);
+        return Ok(account.nickname);
     }
+    let jwt = ensure_trae_jwt(&state, &account).await?;
     let profile = state.api.user_info(&jwt).await.map_err(|e| e.message)?;
     if let Some(nickname) = profile.nickname.as_deref() {
         state.db.update_nickname(&id, nickname)?;
@@ -361,8 +352,12 @@ pub fn delete_account(state: State<'_, AppState>, id: String) -> Result<(), Stri
 
 #[tauri::command]
 pub fn renew_device_id(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let account = find_account(&state, &id)?;
+    if account.account_type == AccountType::Workbuddy {
+        return Err("WorkBuddy 账号不支持重置设备号".into());
+    }
     let accounts = state.db.list_accounts()?;
-    let used: std::collections::HashSet<String> = accounts.iter().map(|a| a.device_id.clone()).collect();
+    let used: HashSet<String> = accounts.iter().map(|a| a.device_id.clone()).collect();
     let fresh = crate::device::generate_unique(&used);
     state.db.update_device_id(&id, &fresh)?;
     log::info!("重置设备号: id={} device_id={}", id, fresh);
@@ -470,7 +465,7 @@ fn max_accounts(state: &State<'_, AppState>) -> i64 {
         .unwrap_or(3)
 }
 
-fn to_view(state: &State<'_, AppState>, account: &crate::model::Account) -> AccountView {
+fn to_view(state: &State<'_, AppState>, account: &Account) -> AccountView {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let record = state.db.today_record(&account.id, &today).ok().flatten();
     AccountView {
@@ -481,5 +476,6 @@ fn to_view(state: &State<'_, AppState>, account: &crate::model::Account) -> Acco
         last_status: account.last_status.clone(),
         today_status: record.as_ref().map(|r| r.status.clone()),
         today_credits: record.map(|r| r.credits),
+        account_type: account.account_type,
     }
 }

@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AccountView, CheckinResult, CreditPack, RecordView, ScheduleConfig, UsageRange, UsageSummary } from "./types";
+import type { AccountType, AccountView, CheckinResult, CreditPack, RecordView, ScheduleConfig, UsageRange, UsageSummary } from "./types";
 
 export const api = {
   listAccounts: () => invoke<AccountView[]>("list_accounts"),
-  loginAccount: (remark: string) => invoke<AccountView>("login_account", { remark }),
-  importLocalAccount: (remark: string) => invoke<AccountView>("import_local_account", { remark }),
+  loginAccount: (remark: string, accountType: AccountType = "trae", reloginId?: string) =>
+    invoke<AccountView>("login_account", { remark, accountType, reloginId: reloginId ?? null }),
   checkinAccount: (id: string) => invoke<CheckinResult>("checkin_account", { id }),
   checkinAll: () => invoke<CheckinResult[]>("checkin_all"),
   getBalance: (id: string) => invoke<number>("get_balance", { id }),

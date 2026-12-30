@@ -14,7 +14,7 @@ describe("accounts store", () => {
 
   it("loads accounts", async () => {
     invoke.mockResolvedValueOnce([
-      { id: "1", remark: "主账号", enabled: true, last_status: "ready", today_status: null, today_credits: null },
+      { id: "1", remark: "主账号", enabled: true, last_status: "ready", today_status: null, today_credits: null, account_type: "trae" },
     ]);
     const store = useAccountsStore();
     await store.load();
@@ -30,5 +30,17 @@ describe("accounts store", () => {
     const results = await store.checkinAll();
     expect(results[0].status).toBe("success");
     expect(store.lastResults).toHaveLength(1);
+  });
+
+  it("passes account type and relogin id to login command", async () => {
+    invoke.mockResolvedValueOnce({ id: "2", remark: "工作号", account_type: "workbuddy" });
+    invoke.mockResolvedValueOnce([]);
+    const store = useAccountsStore();
+    await store.addByLogin("工作号", "workbuddy", "acc-1");
+    expect(invoke).toHaveBeenNthCalledWith(1, "login_account", {
+      remark: "工作号",
+      accountType: "workbuddy",
+      reloginId: "acc-1",
+    });
   });
 });

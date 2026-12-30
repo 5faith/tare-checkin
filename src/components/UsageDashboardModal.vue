@@ -94,6 +94,11 @@ const rangeText = computed(() => {
 });
 
 const maxBucket = computed(() => Math.max(0.001, ...(data.value?.buckets.map(b => b.credits) ?? [])));
+const quotaPercent = computed(() => {
+  const q = data.value?.quota;
+  if (!q || q.total <= 0) return 0;
+  return Math.min(100, Math.max(0, (q.used / q.total) * 100));
+});
 
 function fmt(n: number) {
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
@@ -172,58 +177,82 @@ function compact(n: number) {
       <div v-if="!data && loading" class="hint">加载中…</div>
 
       <template v-if="data">
-        <div class="usage-summary">
-          <div class="usage-stat">
-            <strong>{{ fmt(data.total_credits) }}</strong>
-            <span>消耗积分</span>
+        <div v-if="data.quota" class="usage-quota">
+          <div class="usage-quota-head">
+            <strong>{{ data.quota.plan || "额度概览" }}</strong>
+            <span>剩余 {{ fmt(data.quota.remaining) }} / {{ fmt(data.quota.total) }}</span>
           </div>
-          <div class="usage-stat">
-            <strong>{{ data.project_count }}</strong>
-            <span>项目数</span>
-          </div>
-          <div v-if="data.avg_daily_credits !== null" class="usage-stat">
-            <strong>{{ fmt(data.avg_daily_credits) }}</strong>
-            <span>日均消耗</span>
-          </div>
+          <div class="usage-quota-bar"><i :style="{ width: `${quotaPercent}%` }"></i></div>
+          <small>已用 {{ fmt(data.quota.used) }} · 剩余 {{ fmt(data.quota.remaining) }}</small>
         </div>
 
-        <div class="usage-chart">
-          <div class="usage-yaxis">
-            <span>{{ compact(maxBucket) }}</span>
-            <span>{{ compact(maxBucket / 2) }}</span>
-            <span>0</span>
+        <template v-if="data.detail_available === false">
+          <p class="hint usage-notice">{{ data.notice || "暂无用量明细" }}</p>
+          <div v-if="data.quota_packages?.length" class="usage-models">
+            <h3>套餐分布</h3>
+            <ul>
+              <li v-for="(p, i) in data.quota_packages" :key="i">
+                <span>{{ p.title }}</span>
+                <span>剩余 {{ fmt(Math.max(p.total - p.used, 0)) }}/{{ fmt(p.total) }}</span>
+              </li>
+            </ul>
           </div>
-          <div class="usage-plot">
-            <div class="usage-plot-inner">
-              <div class="usage-grid" aria-hidden="true"><i></i><i></i><i></i></div>
-              <div class="usage-bars" :class="{ compact: range === 'today' }">
-                <div
-                  v-for="b in data.buckets"
-                  :key="b.label"
-                  class="usage-slot"
-                  :title="`${b.label}：${fmt(b.credits)} 积分 · ${b.projects} 个项目`"
-                >
-                  <div class="usage-bar-area">
-                    <span v-if="b.credits > 0" class="usage-value">{{ compact(b.credits) }}</span>
-                    <div class="usage-bar-fill" :style="{ height: barHeight(b.credits) }"></div>
+        </template>
+
+        <template v-else>
+          <div class="usage-summary">
+            <div class="usage-stat">
+              <strong>{{ fmt(data.total_credits) }}</strong>
+              <span>消耗积分</span>
+            </div>
+            <div class="usage-stat">
+              <strong>{{ data.project_count }}</strong>
+              <span>项目数</span>
+            </div>
+            <div v-if="data.avg_daily_credits !== null" class="usage-stat">
+              <strong>{{ fmt(data.avg_daily_credits) }}</strong>
+              <span>日均消耗</span>
+            </div>
+          </div>
+
+          <div class="usage-chart">
+            <div class="usage-yaxis">
+              <span>{{ compact(maxBucket) }}</span>
+              <span>{{ compact(maxBucket / 2) }}</span>
+              <span>0</span>
+            </div>
+            <div class="usage-plot">
+              <div class="usage-plot-inner">
+                <div class="usage-grid" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="usage-bars" :class="{ compact: range === 'today' }">
+                  <div
+                    v-for="b in data.buckets"
+                    :key="b.label"
+                    class="usage-slot"
+                    :title="`${b.label}：${fmt(b.credits)} 积分 · ${b.projects} 个项目`"
+                  >
+                    <div class="usage-bar-area">
+                      <span v-if="b.credits > 0" class="usage-value">{{ compact(b.credits) }}</span>
+                      <div class="usage-bar-fill" :style="{ height: barHeight(b.credits) }"></div>
+                    </div>
+                    <span class="usage-bar-label">{{ b.label }}</span>
                   </div>
-                  <span class="usage-bar-label">{{ b.label }}</span>
                 </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <div class="usage-models">
-          <h3>模型占比</h3>
-          <ul>
-            <li v-for="m in data.models" :key="m.name">
-              <span>{{ m.name }}</span>
-              <span>{{ fmt(m.credits) }} 积分 · {{ m.projects }} 个项目</span>
-            </li>
-            <li v-if="!data.models.length" class="hint">该区间暂无用量</li>
-          </ul>
-        </div>
+          <div class="usage-models">
+            <h3>模型占比</h3>
+            <ul>
+              <li v-for="m in data.models" :key="m.name">
+                <span>{{ m.name }}</span>
+                <span>{{ fmt(m.credits) }} 积分 · {{ m.projects }} 个项目</span>
+              </li>
+              <li v-if="!data.models.length" class="hint">该区间暂无用量</li>
+            </ul>
+          </div>
+        </template>
       </template>
 
       <div class="modal-actions">

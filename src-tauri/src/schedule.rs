@@ -134,14 +134,15 @@ async fn run_if_due(app: &tauri::AppHandle, state: &AppState) {
     }
 }
 
-/// 是否仍有启用账号当天未签到成功
+/// 是否仍有启用且不在冷却期的账号当天未签到成功
 fn has_pending(state: &AppState, date: &str) -> bool {
+    let now = chrono::Utc::now().timestamp();
     state
         .db
         .list_accounts()
         .unwrap_or_default()
         .into_iter()
-        .filter(|a| a.enabled)
+        .filter(|a| a.enabled && !a.cooldown_until.map(|u| u > now).unwrap_or(false))
         .any(|a| match state.db.today_record(&a.id, date) {
             Ok(Some(r)) => r.status != "success" && r.status != "already",
             _ => true,
