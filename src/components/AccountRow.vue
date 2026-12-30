@@ -189,8 +189,11 @@ async function removeAccount() {
           </button>
         </template>
       </div>
-      <span class="nickname">昵称：{{ displayNickname || "—" }}</span>
-      <span class="status" :data-status="account.today_status">{{ statusText() }}</span>
+      <span class="sub-line">
+        <span class="nickname">昵称：{{ displayNickname || "—" }}</span>
+        <span class="sub-sep">·</span>
+        <span class="status" :data-status="account.today_status">{{ statusText() }}</span>
+      </span>
       <span class="balance">
         <button class="balance-pill" title="查看历史积分明细" @click.stop="showHistory = true">
           积分 {{ balance === null ? "—" : balance }} <span class="chevron">›</span>

@@ -299,6 +299,7 @@ components:
 - 账号卡片：`{components.account-row}` — 白底、1px `{colors.border}` 描边、圆角 `{rounded.lg}`、内边距 10px；列表项间距 `{spacing.md}`。
 - 主文案 `{typography.body}` 加粗，副文案（昵称、状态、积分）用 `{typography.small}` + `{colors.sub}`；超长昵称单行省略（`text-overflow: ellipsis`）。
 - 历史记录行：`{colors.surface-subtle}` 底、圆角 `{rounded.md}`、内边距 `{spacing.md}`、字号 `{typography.small}`；来源标签用 `{typography.caption}` 加 1px 描边。
+- 品牌底纹：账号卡片右上角锚定品牌图标（宽 116px、上下贴满卡片、右侧出血 12px），`blur(0.6px)` + `opacity: 0.58`，并用 `mask-image: linear-gradient(90deg, transparent 0%, #000 46%)` 向左渐隐，确保图标的硬边化进白卡、文字区不压图；图标资源只用正方形图标，不含品牌字标。
 - 空态：`.empty` 居中、`{colors.sub}`、上边距 40px；弹层内空态用 `.hint`。
 
 ### 输入与表单
