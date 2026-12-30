@@ -747,7 +747,7 @@ impl WorkBuddyApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, header_regex, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -845,7 +845,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(PATH_CHECKIN_STATUS))
-            .and(header("user-agent", UA_CHECKIN))
+            .and(header_regex("user-agent", &regex::escape(UA_CHECKIN)))
             .and(header("x-user-id", "u1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "code": 0, "data": {"active": true, "today_checked_in": false, "daily_credit": 50}
