@@ -1,7 +1,7 @@
 use crate::model::Account;
 use crate::state::AppState;
 use base64::Engine;
-use p256::ecdsa::signature::{SignatureEncoding, Signer};
+use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use rand::{Rng, RngCore};
@@ -404,7 +404,6 @@ pub async fn refresh_if_needed(
                         account.id,
                         e.message()
                     );
-                    last_err = Some(e.message());
                 }
             }
         }
