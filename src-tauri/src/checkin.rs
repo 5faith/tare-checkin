@@ -9,6 +9,8 @@ pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_SCHEDULED: &str = "scheduled";
 
 const WB_RETRY_WAITS_MS: [u64; 2] = [2000, 4000];
+/// Trae 侧传输层错误与 5xx 的重试等待（毫秒）；业务码错误不重试
+const TRAE_RETRY_WAITS_MS: [u64; 1] = [2000];
 const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
 const DAY_SECS: i64 = 24 * 3600;
 const BLOCKED_PATTERN: &str = "blocked for security";
@@ -67,7 +69,8 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
     };
     // 签到接口只认 15 位设备号，直接用账号的 16 位设备号会被风控拒绝（9074）
     let checkin_device = crate::device::for_checkin(&account.device_id, &account.uid);
-    match state.api.status(&jwt, &checkin_device).await {
+    let status_result = call_with_retry(&state.api, TraeCall::Status, &jwt, &checkin_device, &account.remark).await;
+    match status_result {
         Ok(status) if status.checked_in => {
             let _ = state.db.upsert_record(&account.id, &today(), "already", status.credits, None, None, source);
             let _ = state.db.update_status(&account.id, "ready", None, None);
@@ -85,7 +88,8 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
         Err(e) => return handle_trae_error(state, &account.id, &account.remark, "status", e, source).await,
     }
 
-    match state.api.claim(&jwt, &checkin_device).await {
+    let claim_result = call_with_retry(&state.api, TraeCall::Claim, &jwt, &checkin_device, &account.remark).await;
+    match claim_result {
         Ok(status) => {
             // 领取响应通常只返回 {code:0,message:"success"}，不含积分字段；
             // 成功后回查一次状态，用状态里的 credits 作为本次到账积分（两者不叠加）
@@ -172,11 +176,65 @@ async fn handle_trae_error(
         }
         ErrorAction::AlreadySigned => CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "already".into(), credits: 0.0, error_code: code, message: Some("该设备今日已签到".into()) },
         ErrorAction::RetryOnce => {
-            sleep(Duration::from_secs(2)).await;
+            // 重试已在 call_with_retry 里做完，走到这里说明退避重试后仍然失败
             let _ = state.db.update_status(account_id, "error", None, Some(&e.message));
             CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(format!("网络错误：{}", e.message)) }
         }
         ErrorAction::Fatal => CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(e.message) },
+    }
+}
+
+/// 只有传输层错误与 5xx 值得在同一账号上再试一次，业务码错误重试无意义。
+fn should_retry(e: &crate::trae_api::ApiError) -> bool {
+    matches!(map(e.code, e.http_status.unwrap_or(0), &e.message), ErrorAction::RetryOnce)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TraeCall {
+    Status,
+    Claim,
+}
+
+impl TraeCall {
+    fn label(self) -> &'static str {
+        match self {
+            TraeCall::Status => "查询签到状态",
+            TraeCall::Claim => "领取签到积分",
+        }
+    }
+}
+
+/// 调用签到接口，遇到可重试错误时按 TRAE_RETRY_WAITS_MS 退避后再试。
+/// 查询状态是幂等读；领取重试若撞上已领取，会由 9095 归为“该设备今日已签到”，不会重复发放。
+async fn call_with_retry(
+    api: &crate::trae_api::TraeApi,
+    call: TraeCall,
+    jwt: &str,
+    device: &str,
+    remark: &str,
+) -> Result<crate::trae_api::ApiStatus, crate::trae_api::ApiError> {
+    let mut attempt = 0usize;
+    loop {
+        let result = match call {
+            TraeCall::Status => api.status(jwt, device).await,
+            TraeCall::Claim => api.claim(jwt, device).await,
+        };
+        match result {
+            Err(e) if should_retry(&e) && attempt < TRAE_RETRY_WAITS_MS.len() => {
+                log::warn!(
+                    "签到{}失败，{}ms 后重试: remark={} code={:?} http={:?} msg={}",
+                    call.label(),
+                    TRAE_RETRY_WAITS_MS[attempt],
+                    remark,
+                    e.code,
+                    e.http_status,
+                    e.message
+                );
+                sleep(Duration::from_millis(TRAE_RETRY_WAITS_MS[attempt])).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
     }
 }
 
@@ -667,5 +725,16 @@ mod tests {
         assert!(is_blocked("This check-in was blocked for security reasons."));
         assert!(is_blocked("BLOCKED FOR SECURITY"));
         assert!(!is_blocked("network timeout"));
+    }
+
+    #[test]
+    fn retries_only_transport_and_server_errors() {
+        let transport = crate::trae_api::ApiError { http_status: None, code: None, message: "dns error".into() };
+        assert!(should_retry(&transport));
+        let server = crate::trae_api::ApiError { http_status: Some(503), code: None, message: "busy".into() };
+        assert!(should_retry(&server));
+        // 业务码错误重试无意义
+        let business = crate::trae_api::ApiError { http_status: Some(200), code: Some(1005), message: "cooldown".into() };
+        assert!(!should_retry(&business));
     }
 }

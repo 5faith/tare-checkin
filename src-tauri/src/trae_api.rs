@@ -187,12 +187,14 @@ impl TraeApi {
                 ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") }
             })?;
         log_response("签到接口", path, status, &value, started.elapsed());
-        let code = value.get("code").and_then(|v| v.as_i64());
+        // code 为 0 表示无业务错误，统一按“没有业务码”处理，
+        // 否则 401 这类只有 HTTP 状态的响应会被 Some(0) 盖成普通失败
+        let code = value.get("code").and_then(|v| v.as_i64()).filter(|c| *c != 0);
         let parsed: ApiStatus = serde_json::from_value(value).map_err(|e| ApiError {
             http_status: Some(status), code, message: format!("字段解析失败: {e}"),
         })?;
         if status >= 400 {
-            return Err(ApiError { http_status: Some(status), code: parsed.code.into(), message: parsed.message.unwrap_or_default() });
+            return Err(ApiError { http_status: Some(status), code, message: parsed.message.unwrap_or_default() });
         }
         Ok(parsed)
     }
@@ -231,7 +233,7 @@ impl TraeApi {
         if status >= 400 {
             return Err(ApiError {
                 http_status: Some(status),
-                code: value.get("code").and_then(|v| v.as_i64()),
+                code: value.get("code").and_then(|v| v.as_i64()).filter(|c| *c != 0),
                 message: value.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
             });
         }
@@ -419,7 +421,7 @@ impl TraeApi {
         if status >= 400 {
             return Err(ApiError {
                 http_status: Some(status),
-                code: value.get("code").and_then(|v| v.as_i64()),
+                code: value.get("code").and_then(|v| v.as_i64()).filter(|c| *c != 0),
                 message: value.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
             });
         }
