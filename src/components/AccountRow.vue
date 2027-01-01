@@ -19,6 +19,7 @@ const showUsage = ref(false);
 const confirmDelete = ref(false);
 const deleting = ref(false);
 const message = ref("");
+const deleteError = ref("");
 const nickname = ref<string | null>(props.account.nickname);
 const editing = ref(false);
 const draft = ref("");
@@ -29,7 +30,7 @@ const displayNickname = computed(() => props.account.nickname ?? nickname.value)
 const brandLogo = computed(() => (props.account.account_type === "workbuddy" ? workbuddyLogo : traeLogo));
 const typeLabel = computed(() => (props.account.account_type === "workbuddy" ? "WorkBuddy" : "Trae"));
 
-// 正常结果只短暂展示后淡出，异常态常显，避免列表长期堆着同一句状态
+// 昵称右侧的状态只短暂展示：正常结果 5 秒后淡出，异常态常显，避免一整天挂着同一句话
 const STATUS_VISIBLE_MS = 5000;
 const PERSISTENT_STATUSES = ["needs_login", "cooldown", "failed"];
 
@@ -57,6 +58,15 @@ function restartStatusTimer() {
 }
 
 watch(statusKey, restartStatusTimer, { immediate: true });
+
+// 单账号签到与一键签到都会写 lastResults：即使结果与上次相同，也重新亮一次状态作为操作反馈
+watch(
+  () => store.lastResults.find(r => r.account_id === props.account.id),
+  result => {
+    if (result) restartStatusTimer();
+  },
+);
+
 onBeforeUnmount(() => window.clearTimeout(statusTimer));
 
 const statusText = () => {
@@ -144,7 +154,8 @@ async function checkin() {
   busy.value = true;
   try {
     const r = await store.checkinOne(props.account.id);
-    message.value = r.message ?? r.status;
+    // 签到结果已由昵称右侧的状态表达，底部只在失败时补充原因
+    message.value = r.status === "failed" ? r.message ?? "签到失败" : "";
   } catch (e) {
     message.value = String(e);
   } finally {
@@ -167,12 +178,17 @@ async function relogin() {
   }
 }
 
+function openDelete() {
+  deleteError.value = "";
+  confirmDelete.value = true;
+}
+
 async function removeAccount() {
   deleting.value = true;
   try {
     await store.remove(props.account.id);
   } catch (e) {
-    message.value = String(e);
+    deleteError.value = String(e);
     deleting.value = false;
   }
 }
@@ -240,8 +256,8 @@ async function removeAccount() {
         <button class="link" :disabled="balanceBusy" @click.stop="refreshAccount">
           {{ balanceBusy ? "查询中…" : "刷新" }}
         </button>
+        <small class="row-message" :title="message">{{ message }}</small>
       </span>
-      <small v-if="message">{{ message }}</small>
     </div>
     <div class="row-actions">
       <button
@@ -277,7 +293,7 @@ async function removeAccount() {
         </svg>
         <svg v-else viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z" /></svg>
       </button>
-      <button class="icon-btn danger" title="删除" aria-label="删除" @click="confirmDelete = true">
+      <button class="icon-btn danger" title="删除" aria-label="删除" @click="openDelete">
         <svg viewBox="0 0 24 24">
           <path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" />
           <path d="M10 11v6" /><path d="M14 11v6" />
@@ -290,7 +306,7 @@ async function removeAccount() {
       <div class="modal">
         <h2>删除账号</h2>
         <p class="hint">确定删除“{{ account.remark }}”吗？签到历史也会一并删除，且不可恢复。</p>
-        <p v-if="message" class="error">{{ message }}</p>
+        <p v-if="deleteError" class="error">{{ deleteError }}</p>
         <div class="modal-actions">
           <button class="danger" :disabled="deleting" @click="removeAccount">
             {{ deleting ? "删除中…" : "确认删除" }}
