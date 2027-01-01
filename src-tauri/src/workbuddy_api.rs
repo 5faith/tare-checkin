@@ -447,7 +447,7 @@ impl WorkBuddyApi {
         let resp = req.send().await.map_err(|e| WbError {
             http_status: None,
             code: None,
-            message: e.to_string(),
+            message: crate::logging::reqwest_error(&e),
             invalid_token: false,
         })?;
         let status = resp.status().as_u16();
@@ -460,7 +460,7 @@ impl WorkBuddyApi {
         let text = resp.text().await.map_err(|e| WbError {
             http_status: Some(status),
             code: None,
-            message: e.to_string(),
+            message: crate::logging::reqwest_error(&e),
             invalid_token: false,
         })?;
         let env: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -623,7 +623,7 @@ impl WorkBuddyApi {
         let resp = req.json(&body).send().await.map_err(|e| WbError {
             http_status: None,
             code: None,
-            message: e.to_string(),
+            message: crate::logging::reqwest_error(&e),
             invalid_token: false,
         })?;
         let status = resp.status().as_u16();
@@ -636,7 +636,7 @@ impl WorkBuddyApi {
         let text = resp.text().await.map_err(|e| WbError {
             http_status: Some(status),
             code: None,
-            message: e.to_string(),
+            message: crate::logging::reqwest_error(&e),
             invalid_token: false,
         })?;
         let env: Value = serde_json::from_str(&text).unwrap_or(Value::Null);

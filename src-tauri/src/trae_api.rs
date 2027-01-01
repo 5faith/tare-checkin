@@ -178,9 +178,9 @@ impl TraeApi {
             req = req.header("x-device-id", device_id);
         }
         req = req.header("X-User-Region", "cn");
-        let resp = req.send().await.map_err(|e| ApiError { http_status: None, code: None, message: e.to_string() })?;
+        let resp = req.send().await.map_err(|e| ApiError { http_status: None, code: None, message: crate::logging::reqwest_error(&e) })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
+        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: crate::logging::reqwest_error(&e) })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| {
                 log::warn!("签到接口响应解析失败: path={path} http={status} len={} err={e}", text.len());
@@ -219,9 +219,9 @@ impl TraeApi {
             .body(body.to_owned())
             .send()
             .await
-            .map_err(|e| ApiError { http_status: None, code: None, message: e.to_string() })?;
+            .map_err(|e| ApiError { http_status: None, code: None, message: crate::logging::reqwest_error(&e) })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
+        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: crate::logging::reqwest_error(&e) })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| {
                 log::warn!("业务接口响应解析失败: path={path} http={status} len={} err={e}", text.len());
@@ -410,9 +410,9 @@ impl TraeApi {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ApiError { http_status: None, code: None, message: e.to_string() })?;
+            .map_err(|e| ApiError { http_status: None, code: None, message: crate::logging::reqwest_error(&e) })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
+        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: crate::logging::reqwest_error(&e) })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
         log_response("用户资料", "/cloudide/api/v3/trae/GetUserInfo", status, &value, started.elapsed());
@@ -459,9 +459,9 @@ impl TraeApi {
             .header("Origin", "https://www.trae.cn")
             .send()
             .await
-            .map_err(|e| ApiError { http_status: None, code: None, message: e.to_string() })?;
+            .map_err(|e| ApiError { http_status: None, code: None, message: crate::logging::reqwest_error(&e) })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: e.to_string() })?;
+        let text = resp.text().await.map_err(|e| ApiError { http_status: Some(status), code: None, message: crate::logging::reqwest_error(&e) })?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| ApiError { http_status: Some(status), code: None, message: format!("响应解析失败: {e}") })?;
         log_response("会话换Token", "/cloudide/api/v3/common/GetUserToken", status, &value, started.elapsed());

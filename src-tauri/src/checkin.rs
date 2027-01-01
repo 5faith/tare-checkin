@@ -82,7 +82,7 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
             };
         }
         Ok(_) => {}
-        Err(e) => return handle_trae_error(state, &account.id, &account.remark, e, source).await,
+        Err(e) => return handle_trae_error(state, &account.id, &account.remark, "status", e, source).await,
     }
 
     match state.api.claim(&jwt, &checkin_device).await {
@@ -132,14 +132,28 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
                 message: status.message,
             }
         }
-        Err(e) => handle_trae_error(state, &account.id, &account.remark, e, source).await,
+        Err(e) => handle_trae_error(state, &account.id, &account.remark, "claim", e, source).await,
     }
 }
 
-async fn handle_trae_error(state: &AppState, account_id: &str, remark: &str, e: crate::trae_api::ApiError, source: &str) -> CheckinResult {
+async fn handle_trae_error(
+    state: &AppState,
+    account_id: &str,
+    remark: &str,
+    stage: &str,
+    e: crate::trae_api::ApiError,
+    source: &str,
+) -> CheckinResult {
     let action = map(e.code, e.http_status.unwrap_or(0), &e.message);
     let code = e.code.map(|c| c.to_string());
-    log::warn!("签到失败: remark={} code={:?} http={:?}", remark, code, e.http_status);
+    log::warn!(
+        "签到失败: remark={} 阶段={} code={:?} http={:?} msg={}",
+        remark,
+        stage,
+        code,
+        e.http_status,
+        e.message
+    );
     let _ = state.db.upsert_record(account_id, &today(), "failed", 0.0, code.as_deref(), Some(&e.message), source);
     match action {
         ErrorAction::Cooldown(secs) => {

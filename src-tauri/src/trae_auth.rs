@@ -224,7 +224,7 @@ pub async fn exchange_cloudide(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
-        .map_err(|e| TraeAuthError::Retry(e.to_string()))?;
+        .map_err(|e| TraeAuthError::Retry(crate::logging::reqwest_error(&e)))?;
     let resp = client
         .post(format!("{AUTH_BASE}{CLOUDIDE_EXCHANGE_PATH}"))
         .json(&json!({
@@ -235,12 +235,12 @@ pub async fn exchange_cloudide(
         }))
         .send()
         .await
-        .map_err(|e| TraeAuthError::Retry(format!("Trae 续期请求失败: {e}")))?;
+        .map_err(|e| TraeAuthError::Retry(format!("Trae 续期请求失败: {}", crate::logging::reqwest_error(&e))))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| TraeAuthError::Retry(e.to_string()))?;
+        .map_err(|e| TraeAuthError::Retry(crate::logging::reqwest_error(&e)))?;
     let now = chrono::Utc::now().timestamp();
     parse_exchange_response(status, &text, refresh, old_refresh_exp, now)
         .map_err(|(status, code, msg)| classify_cloudide_error(status, code, &msg))
@@ -260,7 +260,7 @@ pub async fn exchange_device_bound(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
-        .map_err(|e| TraeAuthError::Retry(e.to_string()))?;
+        .map_err(|e| TraeAuthError::Retry(crate::logging::reqwest_error(&e)))?;
     let now = chrono::Utc::now().timestamp();
     let mut last_err = TraeAuthError::Retry("Trae 设备绑定续期失败".into());
     for (client_id, platform, version) in DEVICE_CLIENTS {
@@ -306,7 +306,10 @@ pub async fn exchange_device_bound(
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                last_err = TraeAuthError::Retry(format!("Trae 设备绑定请求失败: {e}"));
+                last_err = TraeAuthError::Retry(format!(
+                    "Trae 设备绑定请求失败: {}",
+                    crate::logging::reqwest_error(&e)
+                ));
                 continue;
             }
         };
@@ -314,7 +317,7 @@ pub async fn exchange_device_bound(
         let text = match resp.text().await {
             Ok(t) => t,
             Err(e) => {
-                last_err = TraeAuthError::Retry(e.to_string());
+                last_err = TraeAuthError::Retry(crate::logging::reqwest_error(&e));
                 continue;
             }
         };
@@ -366,6 +369,7 @@ pub async fn refresh_if_needed(
         .map_err(TraeAuthError::Retry)?
         .ok_or_else(|| TraeAuthError::ReLogin("缺少凭据，请重新登录".into()))?;
     if !force && !crate::jwt::needs_refresh(&cred.access, now) {
+        log::info!("Trae 凭据未过期，跳过续期: remark={} id={}", account.remark, account.id);
         return Ok(cred.access);
     }
     let mut last_err: Option<String> = None;
@@ -374,37 +378,46 @@ pub async fn refresh_if_needed(
         .clone()
         .filter(|s| !s.trim().is_empty());
     if let Some(refresh) = refresh.as_deref() {
-        if let (Some(machine_id), Some(device_key)) =
-            (cred.machine_id.as_deref(), cred.device_key.as_deref())
-        {
-            match exchange_device_bound(
-                Some(&cred.access),
-                refresh,
-                &account.device_id,
-                machine_id,
-                device_key,
-                cred.refresh_expires_at,
-            )
-            .await
-            {
-                Ok(tokens) => {
-                    persist_tokens(state, account, &tokens, None)?;
-                    log::info!(
-                        "Trae 设备绑定续期成功: remark={} id={} 轮换刷新令牌={}",
-                        account.remark,
-                        account.id,
-                        tokens.refresh != refresh
-                    );
-                    return Ok(tokens.token);
+        match (cred.machine_id.as_deref(), cred.device_key.as_deref()) {
+            (Some(machine_id), Some(device_key)) => {
+                match exchange_device_bound(
+                    Some(&cred.access),
+                    refresh,
+                    &account.device_id,
+                    machine_id,
+                    device_key,
+                    cred.refresh_expires_at,
+                )
+                .await
+                {
+                    Ok(tokens) => {
+                        persist_tokens(state, account, &tokens, None)?;
+                        log::info!(
+                            "Trae 设备绑定续期成功: remark={} id={} 轮换刷新令牌={}",
+                            account.remark,
+                            account.id,
+                            tokens.refresh != refresh
+                        );
+                        return Ok(tokens.token);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Trae 设备绑定续期失败，回退 cloudide: remark={} id={} err={}",
+                            account.remark,
+                            account.id,
+                            e.message()
+                        );
+                    }
                 }
-                Err(e) => {
-                    log::warn!(
-                        "Trae 设备绑定续期失败，回退 cloudide: remark={} id={} err={}",
-                        account.remark,
-                        account.id,
-                        e.message()
-                    );
-                }
+            }
+            (machine_id, device_key) => {
+                log::warn!(
+                    "Trae 设备绑定续期跳过: remark={} id={} 原因=缺少设备信息 machine_id={} device_key={}",
+                    account.remark,
+                    account.id,
+                    machine_id.is_some(),
+                    device_key.is_some()
+                );
             }
         }
         match exchange_cloudide(refresh, cred.refresh_expires_at).await {
@@ -428,6 +441,12 @@ pub async fn refresh_if_needed(
                 last_err = Some(e.message());
             }
         }
+    } else {
+        log::warn!(
+            "Trae refresh 续期跳过: remark={} id={} 原因=未保存 refresh token，只能依赖 session 或静默重登",
+            account.remark,
+            account.id
+        );
     }
     if !cred.session.trim().is_empty() {
         match state.api.get_user_token(&cred.session).await {
