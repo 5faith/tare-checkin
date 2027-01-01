@@ -158,9 +158,11 @@ fn parse_callback_account(params: &HashMap<String, String>, token: &str) -> (Str
 }
 
 /// Trae 内嵌登录：打开授权页并等待本地回调，换取 JWT、refresh token 与设备信息。
-pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Result<Account, String> {
+/// `profile_id` 既作为该账号的 WebView 数据目录名，也作为新账号的 ID，
+/// 保证登录态与账号一一对应，多账号之间不会互相顶掉。
+pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String, profile_id: &str) -> Result<Account, String> {
     let started = Instant::now();
-    log::info!("Trae 登录开始: remark={remark}");
+    log::info!("Trae 登录开始: remark={remark} profile={profile_id}");
     if let Some(w) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = w.close();
     }
@@ -178,6 +180,7 @@ pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Res
     )
     .title("登录 Trae")
     .inner_size(480.0, 720.0)
+    .data_directory(crate::paths::webview_dir_for_account(profile_id))
     .build()
     .map_err(|e| e.to_string())?;
     // 豆包 SSO 会通过 window.open 打开 accounts.doubao.com，必须在用户点击前接管新窗口请求
@@ -279,6 +282,7 @@ pub async fn login_with_webview(app: &AppHandle, db: &Db, remark: String) -> Res
             device_id: device.device_id.clone(),
             machine_id: Some(device.machine_id.clone()),
             enabled: true,
+            id: Some(profile_id.to_string()),
         };
         let cred = NewCredentials {
             access: token,
@@ -326,6 +330,13 @@ pub async fn relogin_trae_silent(app: &AppHandle, db: &Db, account: &Account) ->
     }
     log::info!("开始 Trae 静默重登: remark={} uid={}", account.remark, account.uid);
     let home_url: url::Url = COOKIE_URI.parse().map_err(|e| format!("登录地址解析失败: {e}"))?;
+    // 只读取该账号自己的数据目录，避免读到别的账号的登录态
+    let profile_dir = crate::paths::webview_dir_for_account(&account.id);
+    if !profile_dir.exists() {
+        // 升级前的账号只有共享登录态，直接提示重登，不必空等超时
+        log::warn!("Trae 静默重登跳过: remark={} 原因=账号尚无独立登录态", account.remark);
+        return Err("该账号还没有独立登录态，请点重新登录".into());
+    }
     let window = tauri::WebviewWindowBuilder::new(
         app,
         SILENT_WINDOW_LABEL,
@@ -334,6 +345,7 @@ pub async fn relogin_trae_silent(app: &AppHandle, db: &Db, account: &Account) ->
     .title("正在恢复登录")
     .visible(false)
     .inner_size(480.0, 720.0)
+    .data_directory(crate::paths::webview_dir_for_account(&account.id))
     .build()
     .map_err(|e| e.to_string())?;
     if let Err(e) = webview2_probe::install_same_window_handler_in(app, SILENT_WINDOW_LABEL) {

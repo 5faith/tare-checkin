@@ -95,6 +95,9 @@ pub struct NewAccount {
     pub device_id: String,
     pub machine_id: Option<String>,
     pub enabled: bool,
+    /// 登录前预分配的账号 ID，让该账号的 WebView 数据目录与账号一一对应；
+    /// 为空时由数据库随机生成。
+    pub id: Option<String>,
 }
 
 /// 登录时提交的凭据明文，由 `db::save_login` 统一加密落库。

@@ -222,10 +222,16 @@ fn display_name(who: &LoginAccount, enterprise_id: &str, enterprise_name: &str) 
 }
 
 /// WorkBuddy 内嵌登录：WebView 打开授权页，HTTP 轮询 token 与账号信息并落库。
-pub async fn login_embedded(app: &AppHandle, db: &crate::db::Db, remark: String) -> Result<Account, String> {
+/// `profile_id` 既作为该账号的 WebView 数据目录名，也作为新账号的 ID。
+pub async fn login_embedded(
+    app: &AppHandle,
+    db: &crate::db::Db,
+    remark: String,
+    profile_id: &str,
+) -> Result<Account, String> {
     let api = WorkBuddyApi::new();
     let started = Instant::now();
-    log::info!("WorkBuddy 登录开始: remark={remark}");
+    log::info!("WorkBuddy 登录开始: remark={remark} profile={profile_id}");
     if let Some(w) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = w.close();
     }
@@ -245,6 +251,7 @@ pub async fn login_embedded(app: &AppHandle, db: &crate::db::Db, remark: String)
     )
     .title("登录 WorkBuddy")
     .inner_size(480.0, 720.0)
+    .data_directory(crate::paths::webview_dir_for_account(profile_id))
     .build()
     .map_err(|e| e.to_string())?;
     if let Err(e) = webview2_probe::install_same_window_handler_in(app, LOGIN_WINDOW_LABEL) {
@@ -311,6 +318,7 @@ pub async fn login_embedded(app: &AppHandle, db: &crate::db::Db, remark: String)
             device_id: device::generate_unique(&existing_ids),
             machine_id: None,
             enabled: true,
+            id: Some(profile_id.to_string()),
         };
         let cred = NewCredentials {
             access: token.access_token.clone(),
@@ -355,6 +363,11 @@ pub async fn relogin_silent(app: &AppHandle, db: &crate::db::Db, account: &Accou
     }
     let started = Instant::now();
     log::info!("WorkBuddy 静默重登开始: remark={} id={}", account.remark, account.id);
+    // 只读取该账号自己的数据目录，避免读到别的账号的登录态
+    if !crate::paths::webview_dir_for_account(&account.id).exists() {
+        log::warn!("WorkBuddy 静默重登跳过: remark={} 原因=账号尚无独立登录态", account.remark);
+        return Err("该账号还没有独立登录态，请点重新登录".into());
+    }
     let api = WorkBuddyApi::new();
     let result = async {
         let auth_state = api
@@ -371,6 +384,7 @@ pub async fn relogin_silent(app: &AppHandle, db: &crate::db::Db, account: &Accou
         .title("正在恢复 WorkBuddy 登录")
         .visible(false)
         .inner_size(480.0, 720.0)
+        .data_directory(crate::paths::webview_dir_for_account(&account.id))
         .build()
         .map_err(|e| e.to_string())?;
         if let Err(e) = webview2_probe::install_same_window_handler_in(app, SILENT_WINDOW_LABEL) {

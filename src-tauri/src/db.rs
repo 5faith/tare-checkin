@@ -231,6 +231,11 @@ impl Db {
             .map_err(|e| e.to_string())?;
         let (account_id, created) = match existing {
             Some((id, existing_device, existing_type)) => {
+                if let Some(planned) = draft.id.as_deref().filter(|planned| *planned != id) {
+                    // 登录窗口已按预分配 ID 建了 WebView 目录，这里沿用既有账号，
+                    // 该目录会成为孤儿；下次重新登录会落到既有账号的目录。
+                    log::warn!("登录预分配 ID 与既有账号不一致，沿用既有账号: planned={planned} actual={id}");
+                }
                 // WorkBuddy 设备号仅本地展示，重复登录保留原值；Trae 新登录会绑定新设备
                 let device_id = if AccountType::parse(&existing_type) == AccountType::Workbuddy {
                     existing_device
@@ -270,7 +275,10 @@ impl Db {
                 (id, false)
             }
             None => {
-                let id = uuid::Uuid::new_v4().to_string();
+                let id = draft
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 tx.execute(
                     r#"INSERT INTO accounts (
                          id, uid, remark, jwt_enc, session_enc, refresh_token_enc,
@@ -591,6 +599,7 @@ mod tests {
             device_id: "1234567890123456".into(),
             machine_id: None,
             enabled: true,
+            id: None,
         }
     }
 

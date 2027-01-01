@@ -86,10 +86,16 @@ pub async fn login_account(
         ty.as_str(),
         relogin_id
     );
+    // 重新登录复用目标账号的目录；新增账号用新目录，登录成功后目录名即账号 ID
+    let profile_id = relogin_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let account = match ty {
-        AccountType::Trae => crate::login::login_with_webview(&app, &state.db, remark.clone()).await?,
+        AccountType::Trae => {
+            crate::login::login_with_webview(&app, &state.db, remark.clone(), &profile_id).await?
+        }
         AccountType::Workbuddy => {
-            crate::workbuddy_auth::login_embedded(&app, &state.db, remark.clone()).await?
+            crate::workbuddy_auth::login_embedded(&app, &state.db, remark.clone(), &profile_id).await?
         }
     };
     // 重新登录时若登录态解析成了另一个新账号，且总数超过上限，则回滚新账号并提示
@@ -347,7 +353,16 @@ pub async fn refresh_nickname(state: State<'_, AppState>, id: String) -> Result<
 #[tauri::command]
 pub fn delete_account(state: State<'_, AppState>, id: String) -> Result<(), String> {
     log::info!("删除账号: id={}", id);
-    state.db.delete_account(&id)
+    state.db.delete_account(&id)?;
+    // 账号已删，连带清理它独立的 WebView 数据目录；失败只记录，不影响删除结果
+    let dir = crate::paths::webview_dir_for_account(&id);
+    if dir.exists() {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(_) => log::info!("已清理账号 WebView 目录: {dir:?}"),
+            Err(e) => log::warn!("清理账号 WebView 目录失败: {dir:?} err={e}"),
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
