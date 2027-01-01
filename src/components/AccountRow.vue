@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { AccountView } from "../types";
 import { useAccountsStore } from "../stores/accounts";
 import { api } from "../api";
@@ -28,6 +28,36 @@ const saving = ref(false);
 const displayNickname = computed(() => props.account.nickname ?? nickname.value);
 const brandLogo = computed(() => (props.account.account_type === "workbuddy" ? workbuddyLogo : traeLogo));
 const typeLabel = computed(() => (props.account.account_type === "workbuddy" ? "WorkBuddy" : "Trae"));
+
+// 正常结果只短暂展示后淡出，异常态常显，避免列表长期堆着同一句状态
+const STATUS_VISIBLE_MS = 5000;
+const PERSISTENT_STATUSES = ["needs_login", "cooldown", "failed"];
+
+const showStatus = ref(true);
+let statusTimer: number | undefined;
+
+const isPersistentStatus = computed(
+  () =>
+    PERSISTENT_STATUSES.includes(props.account.last_status) ||
+    PERSISTENT_STATUSES.includes(props.account.today_status ?? ""),
+);
+
+// 状态或积分一变就重新计时，让新结果完整停留一次
+const statusKey = computed(() =>
+  [props.account.last_status, props.account.today_status, props.account.today_credits].join("|"),
+);
+
+function restartStatusTimer() {
+  window.clearTimeout(statusTimer);
+  showStatus.value = true;
+  if (isPersistentStatus.value) return;
+  statusTimer = window.setTimeout(() => {
+    showStatus.value = false;
+  }, STATUS_VISIBLE_MS);
+}
+
+watch(statusKey, restartStatusTimer, { immediate: true });
+onBeforeUnmount(() => window.clearTimeout(statusTimer));
 
 const statusText = () => {
   if (props.account.last_status === "needs_login") return "需重新登录";
@@ -191,8 +221,12 @@ async function removeAccount() {
       </div>
       <span class="sub-line">
         <span class="nickname">昵称：{{ displayNickname || "—" }}</span>
-        <span class="sub-sep">·</span>
-        <span class="status" :data-status="account.today_status">{{ statusText() }}</span>
+        <Transition name="status-fade">
+          <span v-if="showStatus" class="status-group">
+            <span class="sub-sep">·</span>
+            <span class="status" :data-status="account.today_status">{{ statusText() }}</span>
+          </span>
+        </Transition>
       </span>
       <span class="balance">
         <button class="balance-pill" title="查看历史积分明细" @click.stop="showHistory = true">

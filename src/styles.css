@@ -56,6 +56,10 @@ button.danger:hover:not(:disabled) { background: #fdecec; }
 .account-row .sub-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .account-row .sub-sep { color: var(--border); }
 .account-row .sub-line .status { flex: 0 0 auto; }
+.account-row .status-group { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+/* 状态文案倒计时结束后淡出，不留下悬空的分隔点 */
+.status-fade-leave-active { transition: opacity 220ms ease; }
+.status-fade-leave-to { opacity: 0; }
 .account-row .nickname { font-size: 12px; color: var(--muted); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-row .status { font-size: 12px; color: var(--muted); }
 .account-row .status[data-status="success"] { color: #16a34a; }

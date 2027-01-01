@@ -303,6 +303,7 @@ components:
 - 卡片三段结构：`name-line`（别称 + 类型角标 + 编辑图标）→ `sub-line`（昵称 · 状态）→ `balance`（积分胶囊 + 用量图标 + 刷新链接）。操作区 `.row-actions` 绝对定位在右下角，与 `balance` 同一基线。
 - 主文案 `{typography.body}` 加粗；副文案（昵称、状态）用 `{typography.small}` + `{colors.sub}`；超长昵称单行省略（`text-overflow: ellipsis`，上限 150px）。
 - 状态色：`data-status="success"` 用 `{colors.positive}`，`data-status="failed"` 用 `{colors.negative}`，其余保持 `{colors.sub}`。
+- 状态展示时长：正常结果（已签 +N / 今日已签 / 未签到）停留 5 秒后淡出 220ms 并从行内移除，分隔点一同隐藏；异常态（签到失败、需重新登录、冷却中）常显，保证问题不会被自动隐藏。状态或积分变化时重新计时。
 - 类型角标：1px `{colors.border}` 描边、圆角 `{rounded.lg}`、字号 10px（见 Known Gaps），文字 `{colors.sub}`。
 - 历史 Tab 记录行（`.record-list li`）：白底 `{colors.surface}`、圆角 `{rounded.md}`、内边距 `{spacing.md}`、行内间距 10px、字号 `{typography.small}`；来源标签用 `{typography.caption}` + 1px 描边。
 - 积分明细行（`.history-list li`）：`{colors.surface-subtle}` 底、圆角 `{rounded.md}`、内边距 `{spacing.md}`；标题 `{typography.body}`、时间 `{typography.caption}`，过期标记追加 `{colors.negative}`。
