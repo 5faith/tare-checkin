@@ -30,6 +30,22 @@ pub fn map(code: Option<i64>, http_status: u16, _message: &str) -> ErrorAction {
     }
 }
 
+/// 文案里是否含中文。服务端业务提示基本是中文，reqwest、JSON 解析这类底层错误是英文。
+fn has_chinese(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 组装面向用户的提示：中文文案原样保留，英文（传输层、解析层）换成中文结论，
+/// 详细原因已由日志记录，不再抛给用户。
+pub fn friendly(message: &str, fallback: &str) -> String {
+    if has_chinese(message) {
+        message.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +75,15 @@ mod tests {
         // 业务码不认识时不能盖掉 401 的登录失效语义
         assert_eq!(map(Some(9999), 401, ""), ErrorAction::ReLogin);
         assert_eq!(map(Some(0), 401, ""), ErrorAction::ReLogin);
+    }
+
+    #[test]
+    fn keeps_chinese_message_and_replaces_english() {
+        // 服务端中文提示原样保留
+        assert_eq!(friendly("当前参与用户太多", "略过"), "当前参与用户太多");
+        // 传输层英文换成中文结论
+        let raw = "error sending request for url (https://api.trae.cn/…)";
+        assert_eq!(friendly(raw, "网络不可达"), "网络不可达");
+        assert_eq!(friendly("", "网络不可达"), "网络不可达");
     }
 }

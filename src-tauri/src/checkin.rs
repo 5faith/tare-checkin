@@ -1,4 +1,4 @@
-use crate::error_map::{map, ErrorAction};
+use crate::error_map::{friendly, map, ErrorAction};
 use crate::model::{Account, AccountType, CheckinResult};
 use crate::state::AppState;
 use crate::workbuddy_api::{WbCtx, WbError, WorkBuddyApi};
@@ -164,7 +164,7 @@ async fn handle_trae_error(
             log::warn!("进入冷却: remark={} 时长={}s", remark, secs);
             let until = Utc::now().timestamp() + secs;
             let _ = state.db.update_status(account_id, "cooldown", Some(until), Some(&e.message));
-            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(format!("冷却中：{}", e.message)) }
+            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(friendly(&e.message, &format!("冷却中，{} 分钟后再试", (secs / 60).max(1)))) }
         }
         ErrorAction::ReLogin => {
             mark_needs_login(state, account_id, remark, &e.message);
@@ -178,9 +178,9 @@ async fn handle_trae_error(
         ErrorAction::RetryOnce => {
             // 重试已在 call_with_retry 里做完，走到这里说明退避重试后仍然失败
             let _ = state.db.update_status(account_id, "error", None, Some(&e.message));
-            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(format!("网络错误：{}", e.message)) }
+            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(friendly(&e.message, "网络不可达，请检查网络或代理设置")) }
         }
-        ErrorAction::Fatal => CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(e.message) },
+        ErrorAction::Fatal => CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(friendly(&e.message, "请求失败，请稍后重试")) },
     }
 }
 
@@ -450,7 +450,7 @@ async fn checkin_workbuddy_one(state: &AppState, account: &Account, source: &str
                 status: "failed".into(),
                 credits: 0.0,
                 error_code: Some("ineligible".into()),
-                message: Some(msg.clone()),
+                message: Some(friendly(&msg, "不满足签到条件")),
             },
             "error",
             None,
@@ -474,7 +474,7 @@ async fn checkin_workbuddy_one(state: &AppState, account: &Account, source: &str
                     status: "failed".into(),
                     credits: 0.0,
                     error_code: Some("blocked".into()),
-                    message: Some(msg.clone()),
+                    message: Some(friendly(&msg, "触发安全拦截，请在官方客户端手动签到")),
                 },
                 "cooldown",
                 Some(until),
@@ -492,7 +492,7 @@ async fn checkin_workbuddy_one(state: &AppState, account: &Account, source: &str
                 status: "failed".into(),
                 credits: 0.0,
                 error_code: code,
-                message: Some(message.clone()),
+                message: Some(friendly(&message, "签到失败，请稍后重试")),
             },
             "error",
             None,
@@ -563,7 +563,11 @@ async fn checkin_workbuddy_one(state: &AppState, account: &Account, source: &str
                     status: "failed".into(),
                     credits: 0.0,
                     error_code: code,
-                    message: Some(msg.clone()),
+                    message: Some(if e.invalid_token {
+                        "登录已失效，请重新登录".to_string()
+                    } else {
+                        friendly(&msg, "网络不可达，请检查网络或代理设置")
+                    }),
                 },
                 status,
                 None,

@@ -139,7 +139,7 @@ async fn fetch_primaries(
             .api
             .usage_primary(jwt, device_id, start_date, end_date, cursor.as_deref())
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))?;
         pages += 1;
         if pages == 1 {
             total = resp.total;
@@ -234,7 +234,7 @@ pub async fn get_usage(
             .api
             .usage_window(&jwt, device_id, &end_str, &end_str)
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))?;
         crate::usage::summarize_today(now_hour, total, primary_total, &primaries, &details)
     } else {
         // 逐日调用汇总接口，保证每日柱与网页看板一致
@@ -246,7 +246,7 @@ pub async fn get_usage(
                 .api
                 .usage_window(&jwt, device_id, &date, &date)
                 .await
-                .map_err(|e| e.message)?;
+                .map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))?;
             daily.push((day, amount));
             day += chrono::Duration::days(1);
             if day <= end_date {
@@ -281,7 +281,7 @@ pub async fn get_balance(state: State<'_, AppState>, id: String) -> Result<f64, 
         .api
         .balance(&jwt, &account.device_id)
         .await
-        .map_err(|e| e.message)
+        .map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))
 }
 
 #[tauri::command]
@@ -299,7 +299,7 @@ pub async fn get_credits_history(
         .api
         .credits_history(&jwt, &account.device_id)
         .await
-        .map_err(|e| e.message)?;
+        .map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))?;
     log::info!("积分明细条数: {}", packs.len());
     Ok(packs)
 }
@@ -334,7 +334,7 @@ pub async fn refresh_nickname(state: State<'_, AppState>, id: String) -> Result<
         return Ok(account.nickname);
     }
     let jwt = ensure_trae_jwt(&state, &account).await?;
-    let profile = state.api.user_info(&jwt).await.map_err(|e| e.message)?;
+    let profile = state.api.user_info(&jwt).await.map_err(|e| crate::error_map::friendly(&e.message, "请求失败，请检查网络或代理设置"))?;
     if let Some(nickname) = profile.nickname.as_deref() {
         state.db.update_nickname(&id, nickname)?;
         log::info!("账号昵称更新成功: id={}", id);
