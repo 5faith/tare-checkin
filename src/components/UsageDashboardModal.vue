@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import type { AccountView, UsageRange } from "../types";
 import { useUsageStore } from "../stores/usage";
+import { useDialog } from "../composables/useDialog";
 
 const props = defineProps<{ account: AccountView }>();
 const emit = defineEmits<{ close: [] }>();
 const store = useUsageStore();
+
+const open = ref(true);
+const panel = ref<HTMLElement | null>(null);
+const { onKeydown } = useDialog(open, panel, () => emit("close"));
 
 const RANGES: { value: UsageRange; label: string }[] = [
   { value: "today", label: "今日" },
@@ -27,20 +32,56 @@ const date = ref(today);
 // 自绘日历：点一下打开、再点一下关闭，便于控制交互与样式
 const pickerOpen = ref(false);
 const viewMonth = ref(new Date());
+const grid = ref<HTMLElement | null>(null);
+const dateBtn = ref<HTMLButtonElement | null>(null);
+/** 键盘焦点所在的日期，和已选日期分开，方向键只移动焦点 */
+const focusDate = ref("");
+const announcement = ref("");
 
-/** 打开时定位到所选日期所在月份 */
+function focusDay(day: string) {
+  focusDate.value = day;
+  nextTick(() => grid.value?.querySelector<HTMLElement>(`[data-date="${day}"]`)?.focus());
+}
+
+function closePicker() {
+  pickerOpen.value = false;
+  nextTick(() => dateBtn.value?.focus());
+}
+
+/** 打开时定位到所选日期所在月份，并把焦点移进日历 */
 function togglePicker() {
   if (pickerOpen.value) {
-    pickerOpen.value = false;
+    closePicker();
     return;
   }
   const [y, m] = date.value.split("-").map(Number);
   viewMonth.value = new Date(y, (m || 1) - 1, 1);
   pickerOpen.value = true;
+  focusDay(date.value);
 }
 
 function shiftMonth(delta: number) {
   viewMonth.value = new Date(viewMonth.value.getFullYear(), viewMonth.value.getMonth() + delta, 1);
+}
+
+const DAY_DELTAS: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+
+/** 日历内部键盘：方向键移动焦点，Esc 只关日历、不关整个弹层 */
+function onCalendarKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    closePicker();
+    return;
+  }
+  const delta = DAY_DELTAS[event.key];
+  if (delta === undefined) return;
+  event.preventDefault();
+  const [y, m, d] = (focusDate.value || date.value).split("-").map(Number);
+  const target = new Date(y, (m || 1) - 1, (d || 1) + delta);
+  const targetStr = localDate(target);
+  if (targetStr > today) return;
+  viewMonth.value = new Date(target.getFullYear(), target.getMonth(), 1);
+  focusDay(targetStr);
 }
 
 /** 周一开头的 7 列日期格，月初前的空位为 null */
@@ -68,7 +109,8 @@ const canNextMonth = computed(() => {
 
 function pickDate(day: string) {
   date.value = day;
-  pickerOpen.value = false;
+  announcement.value = `已选择 ${day}`;
+  closePicker();
 }
 const cacheKey = computed(() => store.key(props.account.id, range.value, date.value));
 const data = computed(() => store.cache[cacheKey.value]);
@@ -119,9 +161,9 @@ function compact(n: number) {
 </script>
 
 <template>
-  <div class="modal-mask" @click.self="emit('close')">
-    <div class="modal usage-modal">
-      <h2>用量看板</h2>
+  <div class="modal-mask" @click.self="emit('close')" @keydown="onKeydown">
+    <div ref="panel" class="modal usage-modal" role="dialog" aria-modal="true" aria-labelledby="usage-modal-title" tabindex="-1">
+      <h2 id="usage-modal-title">用量看板</h2>
       <p class="hint">{{ account.remark }} · 额度消耗</p>
 
       <div class="usage-tabs">
@@ -137,7 +179,16 @@ function compact(n: number) {
 
       <div class="usage-date">
         <div class="usage-date-field">
-          <button type="button" class="usage-date-btn" :class="{ open: pickerOpen }" @click="togglePicker">
+          <button
+            ref="dateBtn"
+            type="button"
+            class="usage-date-btn"
+            :class="{ open: pickerOpen }"
+            :aria-expanded="pickerOpen"
+            aria-haspopup="dialog"
+            aria-label="选择统计日期"
+            @click="togglePicker"
+          >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <rect x="3" y="5" width="18" height="16" rx="2" />
               <path d="M3 10h18M8 3v4M16 3v4" />
@@ -145,23 +196,34 @@ function compact(n: number) {
             <span>{{ date }}</span>
           </button>
 
-          <div v-if="pickerOpen" class="usage-calendar-mask" @click="pickerOpen = false"></div>
-          <div v-if="pickerOpen" class="usage-calendar">
+          <div v-if="pickerOpen" class="usage-calendar-mask" @click="closePicker"></div>
+          <div
+            v-if="pickerOpen"
+            class="usage-calendar"
+            role="dialog"
+            aria-label="选择日期"
+            @keydown="onCalendarKeydown"
+          >
             <div class="usage-calendar-head">
-              <button type="button" @click="shiftMonth(-1)">‹</button>
+              <button type="button" aria-label="上个月" @click="shiftMonth(-1)">‹</button>
               <span>{{ monthLabel }}</span>
-              <button type="button" :disabled="!canNextMonth" @click="shiftMonth(1)">›</button>
+              <button type="button" :disabled="!canNextMonth" aria-label="下个月" @click="shiftMonth(1)">›</button>
             </div>
-            <div class="usage-calendar-week">
+            <div class="usage-calendar-week" aria-hidden="true">
               <span v-for="w in ['一', '二', '三', '四', '五', '六', '日']" :key="w">{{ w }}</span>
             </div>
-            <div class="usage-calendar-grid">
+            <div ref="grid" class="usage-calendar-grid">
               <button
                 v-for="(day, i) in calendarDays"
                 :key="i"
                 type="button"
+                :data-date="day || undefined"
                 :disabled="!day || day > today"
                 :class="{ selected: day === date }"
+                :aria-label="day ? `${day} 的用量` : undefined"
+                :aria-current="day === date ? 'date' : undefined"
+                :tabindex="day === (focusDate || date) ? 0 : -1"
+                @focus="day && (focusDate = day)"
                 @click="day && pickDate(day)"
               >
                 {{ day ? Number(day.slice(8)) : "" }}
@@ -171,6 +233,7 @@ function compact(n: number) {
         </div>
         <span class="hint">{{ rangeText }}</span>
         <button v-if="date !== today" class="usage-today-btn" @click="date = today">回到今天</button>
+        <span class="sr-only" role="status" aria-live="polite">{{ announcement }}</span>
       </div>
 
       <p v-if="error" class="error">{{ error }}</p>

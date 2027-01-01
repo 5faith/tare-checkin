@@ -1,4 +1,4 @@
-use crate::error_map::{friendly, map, ErrorAction};
+use crate::error_map::{cooldown_message, friendly, map, ErrorAction};
 use crate::model::{Account, AccountType, CheckinResult};
 use crate::state::AppState;
 use crate::workbuddy_api::{WbCtx, WbError, WorkBuddyApi};
@@ -106,6 +106,7 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
             let status_text = if status.code == 0 { "success" } else { "failed" };
             let error_code = if status.code == 0 { None } else { Some(status.code.to_string()) };
             let _ = state.db.upsert_record(&account.id, &today(), status_text, credits, error_code.as_deref(), status.message.as_deref(), source);
+            let action = map(Some(status.code), 200, "");
             if status.code == 0 {
                 let _ = state.db.update_status(&account.id, "ready", None, None);
             } else {
@@ -116,7 +117,7 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
                     status.message.as_deref().unwrap_or_default()
                 );
                 // 9074（风控拦截）等业务码按冷却写入，避免状态页显示为普通错误
-                match map(Some(status.code), 200, "") {
+                match action {
                     ErrorAction::Cooldown(secs) => {
                         let until = Utc::now().timestamp() + secs;
                         let _ = state.db.update_status(&account.id, "cooldown", Some(until), status.message.as_deref());
@@ -133,7 +134,12 @@ async fn checkin_trae_one(state: &AppState, account: &Account, force_refresh: bo
                 status: status_text.into(),
                 credits,
                 error_code,
-                message: status.message,
+                // 服务端原文留在记录与日志里，界面只说用户能据以行动的结论
+                message: match action {
+                    ErrorAction::Cooldown(secs) => Some(cooldown_message(secs)),
+                    ErrorAction::DeviceMismatch => Some("设备号被拒绝，可重置设备号".into()),
+                    _ => status.message,
+                },
             }
         }
         Err(e) => handle_trae_error(state, &account.id, &account.remark, "claim", e, source).await,
@@ -164,7 +170,7 @@ async fn handle_trae_error(
             log::warn!("进入冷却: remark={} 时长={}s", remark, secs);
             let until = Utc::now().timestamp() + secs;
             let _ = state.db.update_status(account_id, "cooldown", Some(until), Some(&e.message));
-            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(friendly(&e.message, &format!("冷却中，{} 分钟后再试", (secs / 60).max(1)))) }
+            CheckinResult { account_id: account_id.into(), remark: remark.into(), status: "failed".into(), credits: 0.0, error_code: code, message: Some(cooldown_message(secs)) }
         }
         ErrorAction::ReLogin => {
             mark_needs_login(state, account_id, remark, &e.message);

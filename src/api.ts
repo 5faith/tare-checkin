@@ -13,6 +13,7 @@ export const api = {
     invoke<UsageSummary>("get_usage", { id, range, endDate: endDate ?? null }),
   getCreditsHistory: (id: string) => invoke<CreditPack[]>("get_credits_history", { id }),
   getHistory: (accountId: string, month: string) => invoke<RecordView[]>("get_history", { accountId, month }),
+  getStreak: (accountId: string) => invoke<number>("get_streak", { accountId }),
   setEnabled: (id: string, enabled: boolean) => invoke<void>("set_enabled", { id, enabled }),
   updateRemark: (id: string, remark: string) => invoke<void>("update_remark", { id, remark }),
   refreshNickname: (id: string) => invoke<string | null>("refresh_nickname", { id }),

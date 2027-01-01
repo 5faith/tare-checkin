@@ -2,12 +2,17 @@
 import { onMounted, ref } from "vue";
 import type { AccountView, CreditPack } from "../types";
 import { api } from "../api";
+import { useDialog } from "../composables/useDialog";
 
 const props = defineProps<{ account: AccountView }>();
 const emit = defineEmits<{ close: [] }>();
 const packs = ref<CreditPack[]>([]);
 const loading = ref(true);
 const error = ref("");
+
+const open = ref(true);
+const panel = ref<HTMLElement | null>(null);
+const { onKeydown } = useDialog(open, panel, () => emit("close"));
 
 onMounted(async () => {
   try {
@@ -41,9 +46,9 @@ function remaining(pack: CreditPack) {
 </script>
 
 <template>
-  <div class="modal-mask" @click.self="emit('close')">
-    <div class="modal history-modal">
-      <h2>历史积分明细</h2>
+  <div class="modal-mask" @click.self="emit('close')" @keydown="onKeydown">
+    <div ref="panel" class="modal history-modal" role="dialog" aria-modal="true" aria-labelledby="credits-modal-title" tabindex="-1">
+      <h2 id="credits-modal-title">历史积分明细</h2>
       <p class="hint">{{ account.remark }} · 积分记录</p>
       <div v-if="loading" class="hint">加载中…</div>
       <div v-else-if="error" class="error">{{ error }}</div>

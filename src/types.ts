@@ -9,6 +9,10 @@ export interface AccountView {
   today_status: string | null;
   today_credits: number | null;
   account_type: AccountType;
+  /** 冷却结束的 Unix 秒时间戳；不在冷却中时为 null */
+  cooldown_until: number | null;
+  /** 最近一次签到失败的服务端原文，用于悬停展示与排障 */
+  last_message: string | null;
 }
 
 export interface CheckinResult {

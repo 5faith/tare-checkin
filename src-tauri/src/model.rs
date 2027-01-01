@@ -71,6 +71,10 @@ pub struct AccountView {
     pub today_status: Option<String>,
     pub today_credits: Option<f64>,
     pub account_type: AccountType,
+    /// 冷却结束的 Unix 秒时间戳；前端据此显示剩余时间并在到点后自动恢复
+    pub cooldown_until: Option<i64>,
+    /// 最近一次失败的服务端原文，供前端悬停展示与排障
+    pub last_message: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

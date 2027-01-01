@@ -559,6 +559,37 @@ impl Db {
         Ok(rows.into_iter().find(|r| r.date == date))
     }
 
+    /// 截至 today 的连续签到天数。今天还没签但昨天起是连续的，仍算当前连续。
+    /// 跨月从数据库整体取数，不能只看某个月的记录。
+    pub fn streak(&self, account_id: &str, today: &str) -> Result<i64, String> {
+        use chrono::NaiveDate;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT date FROM checkin_records WHERE account_id=?1 AND status IN ('success','already') ORDER BY date DESC LIMIT 1000",
+            )
+            .map_err(|e| e.to_string())?;
+        let dates = stmt
+            .query_map(params![account_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let Ok(today) = NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+            return Ok(0);
+        };
+        let mut cursor = if dates.contains(&today.format("%Y-%m-%d").to_string()) {
+            today
+        } else {
+            today - chrono::Duration::days(1)
+        };
+        let mut count = 0;
+        while dates.contains(&cursor.format("%Y-%m-%d").to_string()) {
+            count += 1;
+            cursor -= chrono::Duration::days(1);
+        }
+        Ok(count)
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get(0))
@@ -667,6 +698,23 @@ mod tests {
         db.delete_account(&acc.id).unwrap();
         assert!(db.list_accounts().unwrap().is_empty());
         assert!(db.records_for_month(&acc.id, "2026-12").unwrap().is_empty());
+    }
+
+    #[test]
+    fn streak_counts_across_months() {
+        let db = Db::open_in_memory().unwrap();
+        let (acc, _) = db
+            .save_login(&sample_new(AccountType::Trae, "u1", None), &sample_cred("jwt"))
+            .unwrap();
+        for date in ["2026-11-29", "2026-11-30", "2026-12-01"] {
+            db.upsert_record(&acc.id, date, "success", 100.0, None, None, "manual").unwrap();
+        }
+        // 今日 12-02 尚未签到，连续天数仍应从昨天往前算
+        assert_eq!(db.streak(&acc.id, "2026-12-02").unwrap(), 3);
+        // 中间断一天后只剩断点之后的连续
+        db.upsert_record(&acc.id, "2026-12-02", "failed", 0.0, Some("4017"), Some("风控"), "manual").unwrap();
+        assert_eq!(db.streak(&acc.id, "2026-12-02").unwrap(), 3);
+        assert_eq!(db.streak(&acc.id, "2026-12-03").unwrap(), 0);
     }
 
     #[test]

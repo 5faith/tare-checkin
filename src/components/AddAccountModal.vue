@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import type { AccountType } from "../types";
 import { useAccountsStore } from "../stores/accounts";
+import { useDialog } from "../composables/useDialog";
 
 const emit = defineEmits<{ close: [] }>();
 const store = useAccountsStore();
@@ -9,6 +10,11 @@ const remark = ref("");
 const accountType = ref<AccountType>("trae");
 const busy = ref(false);
 const error = ref("");
+
+// 弹层组件自身承载挂载与卸载，传入常开标记即可获得焦点移入与 Esc 关闭
+const open = ref(true);
+const panel = ref<HTMLElement | null>(null);
+const { onKeydown } = useDialog(open, panel, () => emit("close"));
 
 function validate(): boolean {
   if (remark.value.trim()) return true;
@@ -34,9 +40,9 @@ async function login() {
 </script>
 
 <template>
-  <div class="modal-mask">
-    <div class="modal">
-      <h2>添加账号</h2>
+  <div class="modal-mask" @click.self="emit('close')" @keydown="onKeydown">
+    <div ref="panel" class="modal" role="dialog" aria-modal="true" aria-labelledby="add-modal-title" tabindex="-1">
+      <h2 id="add-modal-title">添加账号</h2>
       <div class="type-select" role="radiogroup" aria-label="账号类型">
         <button
           type="button"
@@ -59,12 +65,12 @@ async function login() {
           WorkBuddy
         </button>
       </div>
-      <label>备注名<input v-model="remark" placeholder="例如：主账号" /></label>
-      <p class="hint">将在内嵌窗口打开 {{ accountType === "workbuddy" ? "WorkBuddy" : "Trae" }} 登录页</p>
+      <label>备注名<input v-model="remark" maxlength="20" placeholder="例如：主账号" /></label>
+      <p class="hint">最多 20 个字符 · {{ remark.length }}/20 · 将在内嵌窗口打开 {{ accountType === "workbuddy" ? "WorkBuddy" : "Trae" }} 登录页</p>
       <p v-if="error" class="error">{{ error }}</p>
       <div class="modal-actions">
         <button class="primary" :disabled="busy" @click="login">{{ busy ? "等待登录…" : "内嵌登录" }}</button>
-        <button :disabled="busy" @click="emit('close')">取消</button>
+        <button @click="emit('close')">取消</button>
       </div>
     </div>
   </div>

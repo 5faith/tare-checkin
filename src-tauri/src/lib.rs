@@ -69,6 +69,8 @@ pub fn run() {
             commands::get_usage,
             commands::get_credits_history,
             commands::get_history,
+            commands::get_streak,
+            commands::notify_tray_hint,
             commands::set_enabled,
             commands::update_remark,
             commands::refresh_nickname,

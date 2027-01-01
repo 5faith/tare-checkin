@@ -46,6 +46,18 @@ pub fn friendly(message: &str, fallback: &str) -> String {
     }
 }
 
+/// 冷却时长的用户文案：不足 1 小时按分钟，否则按小时。
+/// 服务端原文（如「当前参与用户太多」）会让用户误以为是平台繁忙，这里统一换成本产品的话术。
+pub fn cooldown_message(secs: i64) -> String {
+    if secs >= 3600 {
+        let hours = (secs as f64 / 3600.0).ceil() as i64;
+        format!("触发平台风控，{hours} 小时后再试")
+    } else {
+        let minutes = (secs / 60).max(1);
+        format!("触发平台风控，{minutes} 分钟后再试")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +97,14 @@ mod tests {
         let raw = "error sending request for url (https://api.trae.cn/…)";
         assert_eq!(friendly(raw, "网络不可达"), "网络不可达");
         assert_eq!(friendly("", "网络不可达"), "网络不可达");
+    }
+
+    #[test]
+    fn cooldown_message_uses_hours_or_minutes() {
+        // 不足 1 小时按分钟，避免「0 小时」这种读不下去的文案
+        assert_eq!(cooldown_message(600), "触发平台风控，10 分钟后再试");
+        assert_eq!(cooldown_message(30), "触发平台风控，1 分钟后再试");
+        assert_eq!(cooldown_message(3600), "触发平台风控，1 小时后再试");
+        assert_eq!(cooldown_message(12 * 3600), "触发平台风控，12 小时后再试");
     }
 }

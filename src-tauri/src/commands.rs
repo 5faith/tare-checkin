@@ -56,6 +56,8 @@ pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, Str
                 today_status: record.as_ref().map(|r| r.status.clone()),
                 today_credits: record.map(|r| r.credits),
                 account_type: a.account_type,
+                cooldown_until: a.cooldown_until,
+                last_message: a.last_message,
             })
         })
         .collect()
@@ -319,6 +321,25 @@ pub fn get_history(
     state.db.records_for_month(&account_id, &month)
 }
 
+/// 连续签到天数：跨月从数据库整体取数，不受历史页所选月份影响。
+#[tauri::command]
+pub fn get_streak(state: State<'_, AppState>, account_id: String) -> Result<i64, String> {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    state.db.streak(&account_id, &today)
+}
+
+/// 首次「关闭到托盘」时的一次性提示，避免用户以为程序被退出了。
+#[tauri::command]
+pub fn notify_tray_hint(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title("Trae 签到")
+        .body("已最小化到托盘，签到仍在后台进行。点击托盘图标可重新打开。")
+        .show()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn set_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<(), String> {
     log::info!("更新账号启用状态: id={} enabled={}", id, enabled);
@@ -492,5 +513,7 @@ fn to_view(state: &State<'_, AppState>, account: &Account) -> AccountView {
         today_status: record.as_ref().map(|r| r.status.clone()),
         today_credits: record.map(|r| r.credits),
         account_type: account.account_type,
+        cooldown_until: account.cooldown_until,
+        last_message: account.last_message.clone(),
     }
 }
